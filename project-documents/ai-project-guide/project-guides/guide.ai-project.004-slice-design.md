@@ -9,7 +9,7 @@ dependsOn:
   - guide.ai-project.process.md
   - guide.ai-project.003-slice-planning.md
 dateCreated: 20250101
-dateUpdated: 20260914
+dateUpdated: 20261207
 ---
 
 #### Summary
@@ -73,6 +73,9 @@ The design should bridge the gap between high-level architecture and concrete ta
 - A migration slice may not need UI Specifications or API Contracts. A UI slice may not need Database Schema. Use judgment.
 - The template below is comprehensive; it is not a mandatory checklist. Every section marked "(if applicable)" should be included only when relevant.
 
+##### Edge Cases Go in Test Cases
+The design's prose covers the main path and real decisions only. An edge case of behavior the design decides goes in `### Test Cases` (under Success Criteria) as one line: the case and the expected result. List only cases that happen in normal use or that would lose or corrupt data; skip unlikely ones. This applies to review findings too: resolve an edge-case finding with a line, not a paragraph.
+
 #### Slice Design Structure
 
 ##### Document Template
@@ -95,7 +98,7 @@ cf validate design project-documents/user/slices/nnn-slice.{slice-name}.md
 
 It prints `PASS` or `FAIL` with the missing headings and exits non-zero on failure. It checks structure only; content quality is still the Design Review Checklist below.
 
-**`review: none` is a Project Manager decision, never an agent's.** Context Forge treats `review: none` in slice-design frontmatter as a review-exempt declaration: it unconditionally clears every slice-scoped review gate (slice review, task review, code review) for that slice. Agents must not add this field, must not run `cf check --set-review-none`, and must not carry it over when using an earlier slice design as a format reference. Write frontmatter from the template, not by copying a sibling document. If `cf next` reports that a review is required before proceeding, stop and tell the Project Manager, or run the review through the project's established review process. Never edit frontmatter to clear a gate.
+**`review: none` is a Project Manager decision, never an agent's.** Context Forge treats `review: none` in slice-design frontmatter as a review-exempt declaration: it unconditionally clears every slice-scoped review gate (slice review, task review, code review) for that slice. Agents must not add this field, must not run `cf check --set-review-none`, and must not carry it over when using an earlier slice design as a format reference. Write frontmatter from the template, not by copying a sibling document. If `cf next` reports that a review is required before proceeding, follow "Review gates" in `guide.ai-project.process`. Never edit frontmatter to clear a gate.
 
 #### Slice Design Patterns
 
@@ -175,7 +178,6 @@ Before approving a slice design:
 - [ ] Migration slices explicitly ensure the system remains working
 - [ ] Irrelevant template sections are omitted rather than filled with boilerplate
 - [ ] `cf validate design` passes for the document
-- [ ] Project Manager approves the design
 
 ##### Common Issues to Avoid
 - **Scope Creep:** Keep slice focused on its defined value delivery
@@ -194,7 +196,6 @@ Phase 4 is complete when:
 - [ ] Relevant specifications are included (UI, API, migration plan, etc.)
 - [ ] Success criteria are specific and measurable
 - [ ] Migration slices describe how the system remains working throughout
-- [ ] Project Manager and Architect approve the design
 
 #### Summary
 The slice design serves as the technical contract for implementation and the reference point for all subsequent development work on this slice.

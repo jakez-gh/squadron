@@ -6,6 +6,8 @@ Complete reference for all squadron CLI commands.
 
 Run structured reviews using built-in templates.
 
+`--model` (or `-p review-model=<name>`) takes a model alias or a recipe name. A recipe runs several reviewers and comb filters as one review; `sq review code`, `slice`, `tasks` and `arch` accept one, and `--profile` with a recipe is refused. Where recipes are found, how to add one and what is refused: [Recipe reviews](PIPELINES.md#recipe-reviews).
+
 ### review arch
 
 Run an architectural review comparing a document against an architecture reference.
@@ -74,13 +76,15 @@ sq review code [OPTIONS] [SLICE_NUMBER]
 | `--rules` | string | no | config `default_rules` | Path to additional rules file |
 | `--rules-dir` | string | no | — | Rules directory override |
 | `--no-rules` | flag | no | off | Suppress all rule injection |
-| `--model` | string | no | config or template default | Model override (e.g. `opus`, `sonnet`) |
+| `--model` | string | no | config, then `haiku-line-pass` | Model override (e.g. `opus`, `sonnet`) |
 | `--profile` | string | no | config | Provider profile (`sdk`, `openrouter`, `openai`, `local`, …) |
 | `-v`, `--verbose` | count | no | config or `0` | Verbosity level |
 | `--output` | string | no | `terminal` | Output format |
 | `--output-path` | string | no | — | File path for `--output file` |
 | `--json` | flag | no | off | Output and save as JSON instead of markdown |
 | `--no-save` | flag | no | off | Do not write a review file |
+
+With no `--model` and no `default_model_code` or `default_model` in config, a review of a diff runs the `haiku-line-pass` recipe, the same code review `P6` gates with. A review with no diff (`--files` alone), with `--no-tools` or with `--profile` runs `haiku-xhigh`, because a recipe is refused there.
 
 ```bash
 # Review a slice's own changes (the common case)
@@ -146,83 +150,6 @@ The CLI prints the chosen reviews-directory location and its source (`--reviews-
 The artifact is named `pr-{number}-review.{type}.md` in the project's `project-documents/user/reviews/` or the built-in `~/.config/squadron/reviews/<host>/<owner>/<repo>/`, since both belong to one repository. When the directory comes from `--reviews-dir` or `review.external_reviews_dir`, it can hold reviews from several repositories, so the name gains the repository: `pr-{number}-review.{type}.{owner}-{repo}.md`. `--json` uses the same names with `.json`.
 
 `--post` writes to the host; a second `--post` on the same pull request updates the existing squadron comment rather than adding a new one.
-
-### review resolve
-
-Record whether a prior review's findings were addressed by the work done since.
-
-```
-sq review resolve [OPTIONS] INDEX [REVIEW_TYPE]
-```
-
-| Argument | Type | Required | Description |
-|----------|------|----------|-------------|
-| `INDEX` | int | yes | Slice number whose review to resolve (e.g. `305`) |
-| `REVIEW_TYPE` | string | no | `code`, `slice`, `tasks`, `arch`. Omit when the index has exactly one review; when several exist the command errors and lists them rather than guessing |
-
-| Option | Type | Required | Default | Description |
-|--------|------|----------|---------|-------------|
-| `--cwd` | string | no | config or `.` | Project directory |
-| `--model` | string | no | config or template default | Judge model override (e.g. `opus`) |
-| `--profile` | string | no | config | Provider profile (`sdk`, `openrouter`, `openai`, `local`, …) |
-| `--no-judge` | flag | no | off | Run the deterministic screens only; never consult the judge |
-| `--since` | string | no | the review's `reviewedSha` | Git ref to measure from |
-| `-v`, `--verbose` | count | no | config or `0` | Verbosity level (`-v` adds the per-finding note column) |
-
-```bash
-# Resolve the only review for slice 305
-sq review resolve 305 -v
-
-# Disambiguate when both a code and a tasks review exist
-sq review resolve 305 code
-
-# Screens only — no model call, no tokens
-sq review resolve 305 --no-judge
-
-# Measure from an explicit ref instead of the review's stamp
-sq review resolve 305 --since v1.4.0
-```
-
-**How the diff base is chosen.** In precedence order: `--since` if given; otherwise the review's own `reviewedSha` frontmatter key, stamped when the review was authored; otherwise the last commit that touched the review file, with a WARNING saying the base is approximate. The reviews directory is excluded from the measurement — a review file is written after the commit its own `reviewedSha` names, so counting it would make every review look like a change to itself.
-
-**What each resolution means.**
-
-| Resolution | Meaning | Exit code |
-|------------|---------|-----------|
-| `ADDRESSED` | Every CONCERN+ finding was settled as addressed, and each claim survived verification against the diff | 0 |
-| `UNADDRESSED` | At least one finding is demonstrably not addressed — commonly, nothing changed since the review | 1 |
-| `UNKNOWN` | The check could not run or could not be trusted: a git failure, a judge transport failure, `--no-judge`, a change set over the injection cap, a claim contradicted by the diff, or a review whose verdict and findings disagree | 1 |
-
-`UNKNOWN` is never a soft pass. A resolution that could not be reached exits 1 exactly as a failure does, so `sq review resolve 305 && ...` is safe to compose.
-
-**The resolution artifact.** Each run writes:
-
-```
-project-documents/user/reviews/{index}-resolution.{type}.{slice-name}-r{n}.md
-```
-
-`{n}` starts at 1 and increments; a resolution is never overwritten, and a name collision raises rather than replacing a record. The name deliberately contains no `-review.` substring, so metrology's review-discovery globs never pick it up.
-
-Frontmatter schema:
-
-| Key | Description |
-|-----|-------------|
-| `docType` | Always `review-resolution` |
-| `reviewFile` | Filename of the review this resolves |
-| `reviewType` | The review's type |
-| `slice`, `project` | Carried from the review's frontmatter |
-| `reviewVerdict` | The review's own verdict, verbatim |
-| `resolution` | `ADDRESSED` \| `UNADDRESSED` \| `UNKNOWN` |
-| `reviewedSha` | What the review assessed, or null |
-| `resolvedSha` | The base the diff actually ran against |
-| `shaSource` | `frontmatter` \| `file-history` \| `since` |
-| `judgeModel` | Model consulted, or null when no judge ran |
-| `dateCreated` | `YYYYMMDD` |
-| `findingStatuses` | List of `{id, status, screen, successor?, note?}` |
-
-**This artifact does not affect `verdict:` on the review file.** The review is the reviewer's record and is never edited by this command. The resolution is evidence for a human — or a future tool — to act on.
-
-**Interim procedure for verdict edits.** Until tooling consumes the artifact directly, a maintainer who edits a review's `verdict:` should do so only when an `ADDRESSED` resolution artifact justifies it, and should cite that artifact's filename in the commit message. This is the practice already used for slice 305's own verdict edit, named here as the standing procedure.
 
 ### review list
 
@@ -506,15 +433,18 @@ model is stored on each record, so an audit can say what produced it.
 Measure the clean HEAD of a repository and record one `code_snapshot` per commit in the metrology store. Each language with an adapter gets eight metrics: file length, function length, cyclomatic complexity, duplicated lines, lint count, type-error count, covered lines and coverable lines. Python measures all eight; TypeScript measures every metric but type errors, which it records as absent (`metric_unsupported`). A metric that can't be measured is absent with a reason and detail, never zero.
 
 ```
-sq metrology snapshot [--cwd PATH] [--json]
+sq metrology snapshot [--cwd PATH] [--json] [--commit REV]
 ```
 
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
 | `--cwd` | path | no | current directory | Repository root to measure. A subdirectory of a repository is refused |
 | `--json` | flag | no | off | Print the `CodeSnapshot` record as JSON instead of the summary |
+| `--commit` | revision | no | clean `HEAD` | Measure this commit from a temp export instead. The summary shows `(exported)` after the commit |
 
 The working tree must be clean; an untracked `.squadron.toml` is the one exception. Snapshotting writes nothing into the repository and exits 1, recording nothing, if it finds the repository changed afterwards. Re-snapshotting a commit replaces its record.
+
+`--commit REV` measures any commit without touching your checkout. The commit is written out with `git archive` into a temporary directory, and measured there with *this* checkout's tools, limits and exclusions. The checkout can be in any state: there is no clean-tree check. Type errors are measured only when the commit's `uv.lock` is byte-identical to the checkout's; otherwise they are absent with `environment_unresolved`. Coverage is absent at an export, because a fresh export has no coverage report. Re-measuring a commit replaces its record.
 
 Lengths count non-blank lines. The limits (`metrology.max_file_lines`, `metrology.max_function_lines`) and exclusions (`metrology.snapshot_exclude`) come from the measured repository's own `.squadron.toml`; see [Metrology keys](#metrology-keys). Without limits the record says none were declared and reports the distributions only.
 
@@ -541,38 +471,110 @@ Coverage comes from a report your project already produces (for example `pytest 
 | `report_missing` | The configured coverage report file doesn't exist |
 | `report_stale` | A tracked file is newer than the coverage report; the detail names it |
 
-Tools are resolved from the measured project (`.venv/bin`, `node_modules/.bin`) before `PATH`, and never installed. **Snapshotting a repository runs executables and config from that repository: its `.venv/bin/ruff`, `.venv/bin/pyright` and `.venv/bin/python`, its `node_modules/.bin/eslint` and its JavaScript config. That executes the repository's code with your full environment inherited, secrets included.** Only snapshot repositories you trust. Exit 1 on a dirty tree, a missing project identity, a repository change during measurement, or a store write failure.
+Tools are resolved from the measured project (`.venv/bin`, `node_modules/.bin`) before `PATH`, and never installed. **Snapshotting a repository runs executables and config from that repository: its `.venv/bin/ruff`, `.venv/bin/pyright` and `.venv/bin/python`, its `node_modules/.bin/eslint` and its JavaScript config. That executes the repository's code with your full environment inherited, secrets included.** Only snapshot repositories you trust. `--commit` has the same trust boundary: an export runs the checkout's tools on an older tree, including that tree's `eslint.config.*`, which is JavaScript. Exit 1 on a dirty tree, a missing project identity, a repository change during measurement, or a store write failure.
 
-## spawn
+## metrology baseline
 
-Spawn a new agent instance.
-
-```
-sq spawn --name <NAME> [OPTIONS]
-```
-
-| Option | Type | Required | Default | Description |
-|--------|------|----------|---------|-------------|
-| `--name` | string | yes | — | Unique agent name |
-| `--type` | string | no | `sdk` | Agent type |
-| `--provider` | string | no | `sdk` | Provider to use |
-| `--cwd` | string | no | `.` | Working directory |
-| `--system-prompt` | string | no | — | System prompt |
-| `--permission-mode` | string | no | `acceptEdits` | Permission mode |
-| `--model` | string | no | config `default_model` | Model override (e.g. `opus`, `sonnet`) |
-
-## agents list
-
-List running agents.
+Start measuring an existing project in one command: check every setting up front, print the scope, take a code snapshot of the clean `HEAD`, then run the audit variance series at that commit and write its noise floor.
 
 ```
-sq agents list [OPTIONS]
+sq metrology baseline [PATH] [--profile PROFILE] [--model MODEL]
 ```
 
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
-| `--state` | string | no | — | Filter by agent state |
-| `--provider` | string | no | — | Filter by provider |
+| `PATH` | path | no | current directory | Project directory to baseline |
+| `--profile` | string | no | `metrology.audit_profile` | Provider profile for the audit runs |
+| `--model` | string | no | `metrology.audit_model` | Model for the audit runs. One must be pinned, here or in config |
+
+**Writes.** One `code_snapshot`, one `audit_run` per successful run and one `audit_noise_floor`, all for the same project and commit. All runs are independent audits (`audit_variance_runs` of them, default 3). View the result with `sq metrology report baseline --project <id>`.
+
+**Checks first.** Before any snapshot or audit, and with nothing written or spent on failure: a clean working tree, a project identity (a git remote or `metrology.project_id`), the audit skill, a provider profile, a pinned audit model (`sq config set metrology.audit_model <model>`, or `--model`), and `metrology.audit_variance_runs` of at least 2.
+
+**Scope report.** The command prints the commit, the files and bytes the snapshot measures after exclusions, the run count, profile, model and the cooldown between runs. It does not prompt and does not estimate wall-clock time. The audit agent reads the repository itself; exclusions do not limit it.
+
+**Exits.** `0`: a snapshot and a floor were written (some runs may have failed; the summary says so). `1`: a check failed, the snapshot failed, or the series produced no floor (rate limit, moved `HEAD`, fewer than 2 successful runs); the snapshot and completed runs are kept, and the command prints `sq metrology audit variance PATH` to run a fresh series. `130`: interrupted; the snapshot and completed runs are kept.
+
+**Config read** (from `PATH`'s own `.squadron.toml`, then user config, for the snapshot and the audit alike): `metrology.audit_model`, `metrology.audit_profile`, `metrology.audit_variance_runs`, `metrology.audit_run_cooldown_s`, `metrology.audit_timeout_s`, plus the snapshot keys under [Metrology keys](#metrology-keys).
+
+**The analysis file.** The audit skill writes an untracked analysis file into the project (`analysis/` or `project-documents/user/analysis/`). The snapshot refuses a dirty tree, so after a baseline `sq metrology snapshot` and a re-run of the baseline are refused until that file is removed or committed. The command names the file on every exit after the first run.
+
+**Baselining a repository runs executables and config from that repository: its `.venv/bin/ruff`, `.venv/bin/pyright` and `.venv/bin/python`, its `node_modules/.bin/eslint` and its JavaScript config. That executes the repository's code with your full environment inherited, secrets included.** Only baseline repositories you trust.
+
+## metrology slice-ranges
+
+Resolve where each slice landed on the target branch and record every landing, so a slice's before and after survive the reflog that proves them.
+
+```
+sq metrology slice-ranges INDEX... [--cwd PATH] [--json]
+```
+
+| Option | Type | Required | Default | Description |
+|--------|------|----------|---------|-------------|
+| `INDEX` | integers | yes | | Slice indices, e.g. `403 404` |
+| `--cwd` | path | no | current directory | Repository root |
+| `--json` | flag | no | off | Print the results as JSON |
+
+The target is `git.integration_branch`, or `main` when it is unset. A slice lands as a merge commit on the target's first-parent history (found by the slice number in the message, as in `sq review code`), or as a fast-forward that only the branch's reflog remembers. A slice can land more than once; each landing is kept separately, oldest first. A stored landing is never changed, and a later run only adds landings it did not have.
+
+One line per slice, then the record's path:
+
+```
+403  merge_commit  1 landing  (new)
+388  unresolved: reflog_unavailable
+Record: <store dir>/sliceranges-<id>.json
+```
+
+`(new)` appears only when this run added a landing. The reasons a slice stays unresolved are `no_landing`, `not_landed` (an in-progress branch, not recorded), `landed_elsewhere`, `reflog_unavailable`, `empty_branch` and `fork_not_ancestor`. To force a slice to be re-resolved, delete its record from the file named on the `Record:` line. Exit 1 when git cannot answer (`git_error`) or the store write fails.
+
+## metrology report slice | project | history
+
+Rollup reports over stored snapshots, audits and review findings. Each figure carries its sample size, and nothing combines sources: a code measurement, an audit delta and a review count are always separate. There is no score.
+
+```
+sq metrology report slice INDEX [--cwd PATH] [--json]
+sq metrology report project [--cwd PATH] [--json]
+sq metrology report history [--cwd PATH] [--json]
+```
+
+`--json` prints the report model instead of the text.
+
+**`report slice`** resolves and records the slice's landings, then compares the code before and after each landing. **It writes:** a boundary commit with no stored snapshot is measured from a temp export (as `snapshot --commit` does) and recorded, and new landings are added to the slice ranges. It never runs an audit; the audit section reads stored runs only and names a missing one. Two measurements are compared only when their tool, rule set and environment are identical; otherwise the row prints `not compared: <reason> (<detail>)` and, where one exists, the command that fixes it (for example re-measuring both commits after a tool upgrade). An unresolved slice prints only its reason. Reviews are listed for a slice only when it has a resolved landing; the review figures are marked `no floor measured`.
+
+**`report project`** shows the latest snapshot, the latest audit baseline with its noise floor, and review findings per category, split into those attributed to a slice with a stored landing and those that are project-only.
+
+**`report history`** lists snapshots in the target's first-parent order, with a marker between rows that cannot be compared. Snapshots of commits off that line are counted, not listed.
+
+Exit 1 on a snapshot, export, git or store failure.
+
+## metrology ingest-reviews
+
+Write one `code_review` record per code-review file into the metrology store, with the findings inline, so review findings can be counted next to the audit's.
+
+```
+sq metrology ingest-reviews [PATHS]... [--cwd PATH]
+```
+
+| Option | Type | Required | Default | Description |
+|--------|------|----------|---------|-------------|
+| `PATHS` | files or directories | no | the project's reviews directory | Review files, or directories searched for `*.md`; relative paths are relative to the current directory, not `--cwd` |
+| `--cwd` | path | no | current directory | Project root; its git remote (or `metrology.project_id`) names the project |
+
+Output is three counts, then each failed file with its reason:
+
+```
+Ingested <n> code reviews into <store dir> (<n> replaced)
+Skipped: <n> not code reviews, <n> unknown verdict
+Failed: <n>
+```
+
+A record is keyed on project and file path, so running the command again replaces the record of a file that was ingested before; it never adds a second one. Arch, slice and tasks reviews are skipped, and so are reviews with an `UNKNOWN` verdict (an unparsed review would otherwise count as zero findings). A file whose frontmatter can't be read, or that lacks `reviewType` or `verdict`, is listed as failed and the rest are still ingested.
+
+Each finding's category is one of the ten audit categories or `correctness`, or missing. Reviews written by `sq review code` carry `categoriesNormalized: true` and are recorded as written. Older reviews carry free-form categories; a fixed table maps the common ones (`error-handling`, `testing`, `design`, ...), everything else becomes `other`, and the record is marked `read_side_mapped`. The model's original string is kept as `raw_category`. The commit is the review's `reviewedSha` when it has one; the slice is read from the `sourceDocument` name (`{n}-slice.` or `{n}-tasks.`).
+
+A finding whose severity isn't a review severity is dropped from its record with a WARNING and a `Dropped:` line in the summary. A record is never removed: a review file that was deleted or renamed leaves its old record behind.
+
+Exit 1 if any file failed, a path doesn't exist, the reviews directory is missing, the project has no identity, or a store write fails (the counts so far are printed first).
 
 ## pipelines list
 
@@ -598,6 +600,28 @@ sq pipelines show <NAME> [--path]
 |--------|------|----------|---------|-------------|
 | `--path` | flag | no | off | Print only the file's path |
 
+## tools
+
+List the names a pipeline step's `allowed_tools` accepts: the tool groups, then every registered tool.
+
+```
+sq tools
+```
+
+Output is plain aligned text in two blocks. `Groups` has one line per group with its member tools. `Tools` has one line per registered tool: its name, the group it belongs to (blank when it is in none) and the first line of its description.
+
+```
+Groups
+  read   read_file, list_files, grep
+  write  write_file
+  shell  bash
+
+Tools
+  bash                shell  Run a shell command in the working directory. ...
+  read_file           read   Read a UTF-8 text file from the working directory. ...
+  cf_set_phase               Set the project's current development phase in context-forge. ...
+```
+
 ## runs list
 
 List running runs and runs you can resume, newest first, with where each one is or resumes. Running runs show `running`, `stale` or `orphaned`. See [Pipelines § Finding, waiting on and pruning runs](PIPELINES.md#finding-waiting-on-and-pruning-runs).
@@ -611,6 +635,21 @@ sq runs list [OPTIONS]
 | `--all` | flag | no | off | Include completed runs with nothing to resume |
 | `--pipeline` | string | no | — | Only runs of this pipeline (case-insensitive) |
 | `-v`, `--verbose` | flag | no | off | Name each unavailable pipeline and why it failed to load |
+| `--json` | flag | no | off | Print the listed runs as a JSON array on stdout instead of the table. The unavailable-pipeline summary stays on stderr |
+
+**`--json` entries.** One object per listed run, newest first, same filters as the table. Keys may be added. A key that does not apply or can't be determined is `null`.
+
+| Key | Meaning |
+|---|---|
+| `run_id` | The run |
+| `pipeline` | Pipeline name |
+| `params` | The run's parameters as given (`slice`, `model`, `review-model` and so on) |
+| `status` | The status the run recorded: `running`, `completed`, `paused`, `failed` |
+| `started_at` | When the run started, ISO 8601 |
+| `active_step` | The step a running run is in; `null` otherwise |
+| `liveness` | For a `running` run, whether its process is there: `live`, `stale` (heartbeat overdue), `orphaned` (process gone), or `unowned` (a prompt-only run or one recorded before ownership existed). `null` for any other status |
+| `working_directory` | Absolute directory the run started in, kept across resumes. Resume from there. `null` for runs started before it was recorded |
+| `checkpoint` | When paused, the same object `sq runs wait --json` prints under `checkpoint`; else `null` |
 
 ## runs wait
 
@@ -634,8 +673,8 @@ sq runs wait <RUN_ID> [--timeout SECONDS] [--json]
 | `status` | The status the run recorded: `running`, `completed`, `paused`, `failed` |
 | `pipeline` | Pipeline name |
 | `started_at`, `updated_at` | ISO 8601 timestamps; `updated_at` gives a pause's age |
-| `checkpoint` | When paused, else `null`: `kind` (`loop_exhausted`, `interactive_checkpoint`, `awaits_human`, `usage_limit`, `agent_question`, `other`), `step`, `step_type`, `is_loop`, `round` and `max_rounds` (loops only), `verdict` (last review), `review_file` (that review's artifact path), `reason`, `paused_at`, `question` (`agent_question` only, else `null`: what the agent asked), `resets_at` (`usage_limit` only, else `null`: when the account's usage limit resets, UTC ISO 8601; `null` if the CLI gave no time) |
-| `failure` | When failed, else `null`: `kind` (`provider_error`, `stall`, `artifact_missing`, `cost_cap`, or `null` when untagged), `step`, `message` |
+| `checkpoint` | When paused, else `null`: `kind` (`loop_exhausted`, `interactive_checkpoint`, `awaits_human`, `usage_limit`, `agent_question`, `parent_conflict`, `other`), `step`, `step_type`, `is_loop`, `round` and `max_rounds` (loops only), `verdict` (last review), `review_file` (that review's artifact path), `reason`, `paused_at`, `question` (`agent_question` and `parent_conflict` only, else `null`: the final text of an agent that stopped with no artifact or with task items unchecked, or the conflicts you are asked to rule on; a `parent_conflict` pause also fills `review_file` with the review that raised them; an agent's text here is whitespace-collapsed and cut to its last 400 characters), `reply` (the whole final text of that agent, uncut, else `null`), `resets_at` (`usage_limit` only, else `null`: when the account's usage limit resets, UTC ISO 8601; `null` if the CLI gave no time) |
+| `failure` | When failed, else `null`: `kind` (`provider_error`, `stall`, `artifact_missing`, `artifact_invalid`, `cost_cap`, or `null` when untagged), `step`, `message`, `agent_text` (the agent's final text, whitespace-collapsed and cut to its last 400 characters, when a dispatch's artifact could not be checked or the agent wrote nothing at all; else `null`) |
 | `reviews` | Every review the run recorded, in the order written (an empty list when there were none): `path` (the review artifact), `paths` (every part file of a split review, else `null`), `template`, `verdict`, `step`, and `round` for a loop step (else `null`). A resumed step's reviews follow its earlier ones |
 
 `--decision accept` on resume needs `checkpoint.is_loop` to be true. No prompt text is included.
@@ -664,47 +703,34 @@ Exits 0 on success, 1 when a named run is live or missing or a file could not be
 |---|---|---|
 | `pipeline.foreground_idle_timeout_s` | 1800 | Longest silence on a dispatch's foreground turn before it is interrupted and the step fails as stalled |
 | `pipeline.run_heartbeat_interval_s` | 30 | Seconds between a running pipeline's heartbeat writes; `stale` after 10 missed |
+| `pipeline.context_rotate_tokens` | 200000 | Context size past which a dispatch's session is replaced at the agent's next commit |
+| `pipeline.context_ceiling_tokens` | 500000 | Context size at which the session is replaced at its next tool call, commit or not |
+| `pipeline.context_warn_share` | 0.8 | Share of the model's window past which one warning is logged per connection |
 
-## task
+## onboard
 
-Send a task prompt to an agent.
-
-```
-sq task <AGENT_NAME> <PROMPT>
-```
-
-| Argument | Type | Required | Description |
-|----------|------|----------|-------------|
-| `AGENT_NAME` | string | yes | Target agent name |
-| `PROMPT` | string | yes | Task prompt to send |
-
-## shutdown
-
-Shutdown agents.
+Adopt an existing (brownfield) codebase into Context Forge. `sq onboard` is a read-only report: it asks cf what it finds, checks the knowledge graph and any comprehension document, and names the next step. Run it through the agent loop `/sq:onboard` (Claude Code) or `$sq-onboard` (Codex), which does each step and asks again.
 
 ```
-sq shutdown <AGENT_NAME>
-sq shutdown --all
-```
-
-| Argument/Option | Type | Required | Description |
-|----------------|------|----------|-------------|
-| `AGENT_NAME` | string | no | Agent to shut down |
-| `--all` | flag | no | Shutdown all agents |
-
-## probe
-
-Report which brownfield capabilities are available here: whether the analysis skill and the `understand-anything` plugin are installed for Claude Code and Codex, and the state of the project's knowledge graph.
-
-```
-sq probe [--json]
+sq onboard [--path DIR] [--json]
+sq onboard register [--path DIR] [--ide TARGET]
+sq onboard decline [--path DIR]
+sq onboard prompt [--path DIR]
 ```
 
 | Option | Type | Required | Description |
 |--------|------|----------|-------------|
-| `--json` | flag | no | Print one compact JSON line instead of indented JSON |
+| `--path` | directory | no | Project directory. Default: the current directory. Used as given, never widened to the git root. Give it after the subcommand. |
+| `--json` | flag | no | Print the report as one JSON object (report only) |
+| `--ide` | string | no | `register` only: IDE target passed to `cf init` unvalidated (`agents` for Codex) |
 
-A field the probe cannot determine is `null`, with a warning on stderr. Exit codes: `0` whenever the probe can report, including when everything is absent; `1` only when the probe itself fails. Fields are defined in the [capability probe contract](../project-documents/user/reference/capability-probe-contract.md).
+The report names one next step: `handoff` (new or already-planned project; the report says whether `/cf:onboard` or `cf next`), `ask-adopt`, `build-graph`, `comprehension`, `concept` or `adopt`. It exits `0` whenever it can report; `1` with one line on stderr when cf is missing, fails, times out, answers with an error or an unknown report version or outcome, or `--path` is not a directory.
+
+- `register` runs `cf init --json` in the project, prints the project name and each step's result, and exits `1` if a step failed. It is safe to re-run.
+- `decline` opts the project out of adoption in cf; `/cf:onboard` then treats it as new.
+- `prompt` prints cf's adoption prompt for the newest comprehension document, and exits `1` if there is none.
+
+Requires cf 0.19.18 or later. Every cf call is bounded by the `cf.cli_timeout_s` config key (seconds, default `300`).
 
 ## events
 

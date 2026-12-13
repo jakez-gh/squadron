@@ -10,7 +10,6 @@ import pytest
 from squadron.data import data_dir
 from squadron.pipeline.actions.branch import BranchAction
 from squadron.pipeline.actions.commit import CommitAction
-from squadron.pipeline.actions.squash import SquashAction
 from squadron.pipeline.executor import ExecutionStatus, execute_pipeline
 from squadron.pipeline.loader import load_pipeline, validate_pipeline
 from squadron.pipeline.models import ActionContext, ActionResult
@@ -19,7 +18,7 @@ from squadron.review.git_utils import (
     resolve_slice_diff_range,
 )
 from tests.conftest import run_test_git
-from tests.pipeline.conftest import phase_artifact_cf_client, write_checked_task_file
+from tests.pipeline.conftest import STUB_FRONTMATTER, phase_artifact_cf_client, write_checked_task_file
 
 _CODE_PIPELINES = ("P6", "implement", "P456", "P56")
 _SLICE = 105
@@ -49,7 +48,7 @@ def test_code_pipelines_enter_implement_devlog_merge_in_order(name: str) -> None
 
 @pytest.mark.parametrize("name", _CODE_PIPELINES)
 def test_code_pipelines_validate(name: str) -> None:
-    assert validate_pipeline(load_pipeline(name)) == []
+    assert validate_pipeline(load_pipeline(name), cwd=".") == []
 
 
 def test_p6_summary_runs_after_the_merge() -> None:
@@ -73,7 +72,7 @@ def test_code_pipelines_gate_on_the_revise_loop(name: str) -> None:
 def test_planning_steps_come_before_the_enter_and_stay_on_the_target(name: str) -> None:
     steps = [s.step_type for s in load_pipeline(name).steps]
     enter = steps.index("branch")
-    assert all(t in {"design", "tasks", "loop", "squash", "summary", "compact"} for t in steps[:enter])
+    assert all(t in {"design", "tasks", "loop", "summary", "compact"} for t in steps[:enter])
 
 
 def test_every_builtin_with_an_implement_step_passes_the_enter_rule() -> None:
@@ -82,7 +81,7 @@ def test_every_builtin_with_an_implement_step_passes_the_enter_rule() -> None:
         definition = load_pipeline(path.stem)
         if any(s.step_type == "implement" for s in definition.steps):
             checked += 1
-            assert validate_pipeline(definition) == [], path.name
+            assert validate_pipeline(definition, cwd=".") == [], path.name
     assert checked >= len(_CODE_PIPELINES)
 
 
@@ -169,12 +168,14 @@ async def test_p6_runs_on_the_slice_branch_and_ends_merged_on_the_target(
     assert observed["branch_during_implement"] == _BRANCH
     assert observed["found_branch"] == _BRANCH
     assert str(observed["diff_range"]).endswith(f"...{_BRANCH}")
-    # The run ends on the target with the slice merged and its DEVLOG entry on the branch.
+    # The run ends on the target with the slice merged and the branch's own commits kept:
+    # the merge never squashes them.
     assert run_test_git(repo, "branch", "--show-current").strip() == "main"
     subjects = run_test_git(repo, "log", "main", "--format=%s").splitlines()
     assert subjects[0] == "merge: slice 105 — stub"
     assert "docs: add DEVLOG entry for slice 105" in subjects
     assert "feat: implement slice 105 (review: PASS)" in subjects
+    assert "feat: implement slice 105 — stub" not in subjects
     assert (repo / "feature.py").exists()
     assert run_test_git(repo, "status", "--porcelain") == ""
 
@@ -199,7 +200,7 @@ async def test_a_non_pass_code_review_pauses_without_merging(
     repo = temp_git_repo
     monkeypatch.setenv("SQUADRON_NO_INTERACTIVE", "1")
     (repo / "DEVLOG.md").write_text("# devlog\n")
-    (repo / _ROOT_DESIGN).write_text("# stub design\n")
+    (repo / _ROOT_DESIGN).write_text(f"{STUB_FRONTMATTER}# stub design\n")
     run_test_git(repo, "add", "-A")
     run_test_git(repo, "commit", "-q", "-m", "devlog")
 
@@ -212,10 +213,10 @@ async def test_a_non_pass_code_review_pauses_without_merging(
 
     async def dispatch(ctx: ActionContext) -> ActionResult:
         # Design and tasks steps need their artifacts; implement commits code.
-        (repo / _ROOT_DESIGN).write_text("# stub design\n")
+        (repo / _ROOT_DESIGN).write_text(f"{STUB_FRONTMATTER}# stub design\n")
         tasks = repo / f"project-documents/user/tasks/{_SLICE}-tasks.stub.md"
         tasks.parent.mkdir(parents=True, exist_ok=True)
-        tasks.write_text("# stub tasks\n")
+        tasks.write_text(f"{STUB_FRONTMATTER}# stub tasks\n")
         if run_test_git(repo, "branch", "--show-current").strip() == _BRANCH:
             (repo / "feature.py").write_text(f"# {ctx.step_name}\n")
             run_test_git(repo, "add", "-A")
@@ -254,7 +255,6 @@ async def test_a_non_pass_code_review_pauses_without_merging(
             "review": review_action,
             "checkpoint": _ok("checkpoint"),
             "commit": CommitAction(),
-            "squash": SquashAction(),
             "devlog": _ok("devlog"),
             "summary": _ok("summary"),
             "compact": _ok("compact"),
@@ -276,7 +276,7 @@ async def test_a_second_p6_run_keeps_the_branch_work(temp_git_repo: Path, tmp_pa
 
     repo = temp_git_repo
     (repo / "DEVLOG.md").write_text("# devlog\n")
-    (repo / _ROOT_DESIGN).write_text("# stub design\n")
+    (repo / _ROOT_DESIGN).write_text(f"{STUB_FRONTMATTER}# stub design\n")
     write_checked_task_file(repo, "105-tasks.stub.md")
     run_test_git(repo, "add", "-A")
     run_test_git(repo, "commit", "-q", "-m", "setup")

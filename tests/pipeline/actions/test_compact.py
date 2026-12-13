@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from squadron.core.models import Effort
 from squadron.pipeline.actions.compact import CompactAction
 from squadron.pipeline.models import ActionContext
-from squadron.pipeline.usage_capture import UsageCapture, UsageCaptureMissingError
+from squadron.pipeline.usage_capture import EFFORT_SENT_KEY, UsageCapture, UsageCaptureMissingError
 from tests.pipeline.conftest import session_reply
 
 _MOD = "squadron.pipeline.actions.compact"
@@ -283,14 +285,92 @@ async def test_capture_turn_records_usage(action: CompactAction) -> None:
     telemetry = RunTelemetry(turns=1, usage=TokenUsage(prompt=80, completion=8), cost_usd=0.02)
     session = MagicMock()
     session.current_model = None
+    session.effort = Effort.high
     session.compact = AsyncMock(return_value=SessionReply("summary", telemetry))
 
     result = await action.execute(_make_context(sdk_session=session, params={"model": "haiku"}))
 
     record = UsageRecord.from_dict(result.metadata[USAGE_KEY])  # type: ignore[arg-type]
     assert (record.turns, record.cost_usd, record.model) == (1, 0.02, "haiku")
-    assert record.effort is None
+    assert record.effort == "high"
+    assert result.metadata[EFFORT_SENT_KEY] == "high"
     assert record.duration_seconds is not None
+
+
+@pytest.mark.asyncio
+async def test_compact_with_no_session_effort_records_none(action: CompactAction) -> None:
+    from squadron.core.usage import RunTelemetry, TokenUsage, UsageRecord
+    from squadron.pipeline.sdk_turns import SessionReply
+    from squadron.providers.base import USAGE_KEY
+
+    telemetry = RunTelemetry(turns=1, usage=TokenUsage(prompt=5))
+    session = MagicMock()
+    session.current_model = None
+    session.effort = None
+    session.compact = AsyncMock(return_value=SessionReply("summary", telemetry))
+
+    result = await action.execute(_make_context(sdk_session=session))
+
+    assert UsageRecord.from_dict(result.metadata[USAGE_KEY]).effort is None  # type: ignore[arg-type]
+    assert result.metadata[EFFORT_SENT_KEY] is None
+
+
+@pytest.mark.asyncio
+async def test_compact_alias_with_a_different_effort_warns_once(
+    action: CompactAction, caplog: pytest.LogCaptureFixture
+) -> None:
+    from squadron.core.usage import RunTelemetry, TokenUsage
+    from squadron.pipeline.sdk_turns import SessionReply
+
+    telemetry = RunTelemetry(turns=1, usage=TokenUsage(prompt=5))
+    session = MagicMock()
+    session.current_model = None
+    session.effort = Effort.high
+    session.compact = AsyncMock(return_value=SessionReply("summary", telemetry))
+    context = _make_context(sdk_session=session, params={"model": "low-effort-alias"})
+
+    with (
+        patch(f"{_MOD}.model_effort", return_value=Effort.low),
+        caplog.at_level(logging.WARNING),
+    ):
+        await action.execute(context)
+        await action.execute(context)
+
+    warnings = [r for r in caplog.records if "#216" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "low-effort-alias" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_compact_alias_that_sets_no_effort_logs_no_warning(
+    action: CompactAction, caplog: pytest.LogCaptureFixture
+) -> None:
+    from squadron.core.usage import RunTelemetry, TokenUsage
+    from squadron.pipeline.sdk_turns import SessionReply
+
+    telemetry = RunTelemetry(turns=1, usage=TokenUsage(prompt=5))
+    session = MagicMock()
+    session.current_model = None
+    session.effort = Effort.high
+    session.compact = AsyncMock(return_value=SessionReply("summary", telemetry))
+
+    with patch(f"{_MOD}.model_effort", return_value=None), caplog.at_level(logging.WARNING):
+        await action.execute(_make_context(sdk_session=session, params={"model": "plain-alias"}))
+
+    assert not [r for r in caplog.records if "#216" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_failed_compact_stamps_the_session_effort(action: CompactAction) -> None:
+    session = MagicMock()
+    session.current_model = None
+    session.effort = Effort.medium
+    session.compact = AsyncMock(side_effect=RuntimeError("sdk blew up"))
+
+    result = await action.execute(_make_context(sdk_session=session))
+
+    assert result.success is False
+    assert result.metadata[EFFORT_SENT_KEY] == "medium"
 
 
 @pytest.mark.asyncio
@@ -315,3 +395,48 @@ async def test_compact_without_capture_is_a_clear_error(action: CompactAction) -
 
     with pytest.raises(UsageCaptureMissingError, match="compact"):
         await action.execute(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_rotation_refused_at_the_budget_fails_as_cost_cap_and_records_the_capture(
+    action: CompactAction,
+) -> None:
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    from squadron.pipeline.failure_kind import FAILURE_KIND_KEY, FailureKind
+    from squadron.providers.base import USAGE_KEY
+    from tests.pipeline.conftest import ScriptedClient, scripted_session, sdk_result, sdk_text
+
+    # The capture's result reports a total that leaves nothing of the $1 budget.
+    client = ScriptedClient([sdk_text("summary"), sdk_result(total_cost_usd=1.0)])
+    session = scripted_session(client)
+    session.base_options = ClaudeAgentOptions(
+        cwd=".", permission_mode="bypassPermissions", max_budget_usd=1.0
+    )
+
+    result = await action.execute(_make_context(sdk_session=session))
+
+    assert result.success is False
+    assert result.metadata[FAILURE_KIND_KEY] == FailureKind.COST_CAP.value
+    assert USAGE_KEY in result.metadata  # the capture's spend counts toward the run's cap
+    assert session.client is client  # the refused rotation left the working client in place
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rotation_that_carries_spend_records_it(action: CompactAction) -> None:
+    """Any failure after the capture, not only the budget one: the capture was paid for."""
+    from squadron.core.usage import RunTelemetry, TokenUsage
+    from squadron.providers.base import USAGE_KEY
+    from squadron.providers.errors import ProviderError
+
+    failure = ProviderError("could not switch to model sonnet-id")
+    failure.telemetry = RunTelemetry(turns=1, usage=TokenUsage(prompt=10, completion=2), cost_usd=0.4)
+    session = MagicMock()
+    session.current_model = None
+    session.effort = None
+    session.compact = AsyncMock(side_effect=failure)
+
+    result = await action.execute(_make_context(sdk_session=session))
+
+    assert result.success is False
+    assert USAGE_KEY in result.metadata

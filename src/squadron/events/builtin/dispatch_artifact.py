@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from squadron.documents.frontmatter import read_frontmatter
 from squadron.events import EventType, register_event_action
 from squadron.events.builtin.artifact_paths import dispatch_artifact_paths, dispatch_scope
 from squadron.events.contexts import EventContext, PostActionContext
@@ -20,7 +22,13 @@ from squadron.integrations.context_forge import ContextForgeError
 from squadron.pipeline.actions import ActionType
 from squadron.pipeline.actions.dispatch import SKIPPED_KEY
 from squadron.pipeline.commit_plan import PLAN_PARAM, SLICE_PARAM
-from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY, FAILURE_KIND_KEY, FailureKind
+from squadron.pipeline.failure_kind import (
+    AGENT_QUESTION_KEY,
+    AGENT_REPLY_KEY,
+    AGENT_TEXT_KEY,
+    FAILURE_KIND_KEY,
+    FailureKind,
+)
 from squadron.pipeline.models import ActionResult, ValidationError
 from squadron.pipeline.steps.phase import ArtifactKind
 from squadron.pipeline.text_tail import tail_text
@@ -29,26 +37,64 @@ from squadron.review.persistence import CfClientProtocol
 _logger = logging.getLogger(__name__)
 
 
-def _resolve_paths(kind: ArtifactKind, scope: str, resolve: Callable[[], list[str]]) -> list[str] | str:
-    """Run *resolve*; the paths, or a failure message (logged at WARNING, or ERROR for a cf error)."""
+@dataclass(frozen=True)
+class _PostConditionFailure:
+    """Why the post-condition failed.
+
+    ``kind`` is ``ARTIFACT_MISSING`` when the check ran and the agent wrote nothing, and
+    None when the check itself could not run (a Context Forge error, an unreadable path).
+    """
+
+    message: str
+    kind: FailureKind | None = None
+
+
+def _fail(msg: str, kind: FailureKind | None = None) -> _PostConditionFailure:
+    _logger.warning("dispatch post-condition: %s", msg)
+    return _PostConditionFailure(msg, kind)
+
+
+def _frontmatter_failure(
+    kind: ArtifactKind, rel_path: str, full_path: Path
+) -> _PostConditionFailure | None:
+    """The failure when the artifact just written has no readable frontmatter block (#385).
+
+    A producer that rewrites a document can drop the closing ``---``. Everything that reads
+    the document afterwards (the stamps, ``cf``, the next round) depends on that block, so
+    the dispatch fails here and the damaged file is not committed or reviewed.
+    """
+    try:
+        readable = read_frontmatter(full_path) is not None
+    except (OSError, UnicodeDecodeError) as exc:
+        return _fail(f"could not read {kind.value} artifact at {rel_path}: {exc}")
+    if readable:
+        return None
+    return _fail(
+        f"{kind.value} artifact at {rel_path} has no readable YAML frontmatter: the block "
+        "must open and close with a `---` line and parse to a mapping",
+        FailureKind.ARTIFACT_INVALID,
+    )
+
+
+def _resolve_paths(
+    kind: ArtifactKind, scope: str, resolve: Callable[[], list[str]]
+) -> list[str] | _PostConditionFailure:
+    """Run *resolve*; the paths, or the failure (logged at WARNING, or ERROR for a cf error)."""
     try:
         paths = resolve()
     except ContextForgeError as exc:
         # Expected, named failure (D5, #202): the cf message already says what to fix, so
         # it is the whole error: logged at ERROR without a traceback.
         _logger.error("dispatch post-condition: %s", exc)
-        return str(exc)
+        return _PostConditionFailure(str(exc))
     except (ValueError, TypeError, FileNotFoundError) as exc:
-        msg = f"could not resolve expected {kind.value} artifact path for {scope}: {exc}"
-        _logger.warning("dispatch post-condition: %s", msg)
-        return msg
+        return _fail(f"could not resolve expected {kind.value} artifact path for {scope}: {exc}")
     if not paths:
-        msg = (
+        return _fail(
             f"agent wrote no {kind.value} artifact for {scope} "
-            f"(Context Forge lists no {kind.value} files for it)"
+            f"(Context Forge lists no {kind.value} files for it)",
+            FailureKind.ARTIFACT_MISSING,
         )
-        _logger.warning("dispatch post-condition: %s", msg)
-        return msg
     return paths
 
 
@@ -59,12 +105,11 @@ def _check_dispatch_artifact_written(
     paths: list[str],
     cwd: str,
     run_started_at: datetime,
-) -> str | None:
-    """Verify one of *paths* was written this run.
+) -> _PostConditionFailure | None:
+    """Verify one of *paths* was written this run with frontmatter that still parses.
 
-    Returns None if the post-condition is satisfied, else an error message
-    naming the failure mode. Every failure mode fails closed (returns a
-    message) and is logged at WARNING — never a silent pass.
+    Returns None if the post-condition is satisfied, else the failure. Every failure
+    mode fails closed and is logged at WARNING — never a silent pass.
     """
 
     base_dir = Path(cwd) if cwd else Path(".")
@@ -74,19 +119,16 @@ def _check_dispatch_artifact_written(
             if not full_path.exists():
                 continue
             mtime = datetime.fromtimestamp(full_path.stat().st_mtime, tz=UTC)
-            if mtime >= run_started_at:
-                return None
         except OSError as exc:
-            msg = f"could not verify {kind.value} artifact at {rel_path}: {exc}"
-            _logger.warning("dispatch post-condition: %s", msg)
-            return msg
+            return _fail(f"could not verify {kind.value} artifact at {rel_path}: {exc}")
+        if mtime >= run_started_at:
+            return _frontmatter_failure(kind, rel_path, full_path)
 
-    msg = (
+    return _fail(
         f"phase dispatch completed but no {kind.value} artifact was written "
-        f"for {scope} (expected one of: {', '.join(paths)})"
+        f"for {scope} (expected one of: {', '.join(paths)})",
+        FailureKind.ARTIFACT_MISSING,
     )
-    _logger.warning("dispatch post-condition: %s", msg)
-    return msg
 
 
 def _dispatch_artifact_post_condition_error(
@@ -98,7 +140,7 @@ def _dispatch_artifact_post_condition_error(
     cwd: str,
     run_started_at: datetime | None,
     run_state_error: str | None,
-) -> str | None:
+) -> _PostConditionFailure | None:
     """Resolve the dispatch artifact post-condition for one dispatch action.
 
     Returns None if satisfied, else the failure message. Every branch fails
@@ -106,49 +148,40 @@ def _dispatch_artifact_post_condition_error(
     helpers it calls).
     """
     if run_state_error is not None:
-        return run_state_error
+        return _PostConditionFailure(run_state_error)
     if run_started_at is None:
         # Only reachable if a future caller sets expected_kind without also
         # resolving run_started_at/run_state_error — guards the invariant.
-        msg = "run start time unavailable"
-        _logger.warning("dispatch post-condition: %s", msg)
-        return msg
+        return _fail("run start time unavailable")
     try:
         scope = dispatch_scope(slice_param, plan_param).label
     except ValueError as exc:
-        msg = f"could not resolve expected {kind.value} artifact path: {exc}"
-        _logger.warning("dispatch post-condition: %s", msg)
-        return msg
+        return _fail(f"could not resolve expected {kind.value} artifact path: {exc}")
     paths = _resolve_paths(
         kind, scope, lambda: dispatch_artifact_paths(kind, slice_param, plan_param, cf_client, cwd)
     )
-    if isinstance(paths, str):
+    if isinstance(paths, _PostConditionFailure):
         return paths
     return _check_dispatch_artifact_written(
         kind=kind, scope=scope, paths=paths, cwd=cwd, run_started_at=run_started_at
     )
 
 
-_QUESTION_CLOSERS = "*_`\"')]"
+def _failure_metadata(failure: _PostConditionFailure, response: str) -> dict[str, object]:
+    """The failure's kind and the agent's final text.
 
-
-def _asks_question(response: str) -> bool:
-    """Whether any line of *response* ends on a question mark.
-
-    A line, not the whole text: an agent often asks, lists options, then recommends one
-    (#266). Markdown emphasis and closing quotes after the question mark don't count.
+    An agent that wrote no artifact but said something is waiting for an answer, not
+    broken (#249), whatever its punctuation (#406): the run pauses and its final text is
+    the question. No text at all, or a check that could not run, fails the run.
     """
-    return any(line.rstrip().rstrip(_QUESTION_CLOSERS).endswith("?") for line in response.splitlines())
-
-
-def _failure_metadata(response: str, final_text: str) -> dict[str, object]:
-    """An agent that asked a question is waiting for an answer, not broken (#249)."""
-    if _asks_question(response):
+    final_text = tail_text(response)
+    if failure.kind is FailureKind.ARTIFACT_MISSING and response.strip():
         return {
             FAILURE_KIND_KEY: FailureKind.AGENT_QUESTION.value,
             AGENT_QUESTION_KEY: final_text,
+            AGENT_REPLY_KEY: response,
         }
-    return {FAILURE_KIND_KEY: FailureKind.ARTIFACT_MISSING.value}
+    return {FAILURE_KIND_KEY: FailureKind.ARTIFACT_MISSING.value, AGENT_TEXT_KEY: final_text}
 
 
 class DispatchArtifactAction:
@@ -166,13 +199,16 @@ class DispatchArtifactAction:
         if (
             context.action_type != ActionType.DISPATCH
             or not context.result.success
-            or context.expected_artifact_kind is None
             # A step that kept its existing artifact wrote nothing this run, by design.
             or context.result.outputs.get(SKIPPED_KEY)
         ):
             return ActionResult(success=True, action_type=self.name, outputs={})
+        if context.expected_artifact_kind is None:
+            # No artifact to miss. An implement step is held to its task file by the
+            # dispatch itself (#293, #406); nothing is read from the agent's text here.
+            return ActionResult(success=True, action_type=self.name, outputs={})
 
-        error = _dispatch_artifact_post_condition_error(
+        failure = _dispatch_artifact_post_condition_error(
             kind=context.expected_artifact_kind,
             slice_param=context.params.get(SLICE_PARAM),
             plan_param=context.params.get(PLAN_PARAM),
@@ -181,18 +217,24 @@ class DispatchArtifactAction:
             run_started_at=context.run_started_at,
             run_state_error=context.run_state_error,
         )
-        if error is not None:
-            # The agent's last words say why no artifact exists (D7). Appended
-            # here, once, so every failure branch carries it.
-            response = str(context.result.outputs.get("response", ""))
-            final_text = tail_text(response)
-            error = f'{error}; agent\'s final text: "{final_text}"'
+        if failure is not None and failure.kind is FailureKind.ARTIFACT_INVALID:
             return ActionResult(
                 success=False,
                 action_type=self.name,
                 outputs={},
-                error=error,
-                metadata=_failure_metadata(response, final_text),
+                error=failure.message,
+                metadata={FAILURE_KIND_KEY: failure.kind.value},
+            )
+        if failure is not None:
+            # The agent's last words say why no artifact exists (D7). Appended
+            # here, once, so every such failure carries it.
+            response = str(context.result.outputs.get("response", ""))
+            return ActionResult(
+                success=False,
+                action_type=self.name,
+                outputs={},
+                error=f'{failure.message}; agent\'s final text: "{tail_text(response)}"',
+                metadata=_failure_metadata(failure, response),
             )
         return ActionResult(success=True, action_type=self.name, outputs={})
 

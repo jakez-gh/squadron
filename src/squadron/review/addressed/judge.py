@@ -7,9 +7,8 @@ template is a judge template, so a persisted file here would be swept into the
 calibration sample set — decider evidence counted as assessor evidence.
 
 Context-free by construction: the caller resolves the model and profile and
-passes them in, so the same transport serves the gate loop
-(``pipeline/actions/findings_addressed/judge.py``) and the interactive
-``sq review resolve`` path without either owning the other's machinery.
+passes them in; the gate loop
+(``pipeline/actions/findings_addressed/judge.py``) is the caller.
 """
 
 from __future__ import annotations
@@ -17,6 +16,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from squadron.core.models import Effort
+from squadron.core.usage import UsageRecord
 from squadron.review.addressed.models import FindingOutcome, FindingRecord
 from squadron.review.addressed.parsing import (
     is_parse_failure,
@@ -24,6 +25,7 @@ from squadron.review.addressed.parsing import (
     statuses_to_outcomes,
 )
 from squadron.review.addressed.screens import RoundDiff
+from squadron.review.models import ReviewResult
 from squadron.review.review_client import run_review_with_profile
 from squadron.review.templates import get_template, load_all_templates
 
@@ -42,6 +44,12 @@ class JudgeLegResult:
     failed: bool = False
     model: str | None = None
     template: str | None = None
+    # What the judge call returned, so the caller can account for its spend (#294).
+    # None when no call was made or the transport failed.
+    review_result: ReviewResult | None = None
+    # The same spend as a usage record; set by a caller that has the run's model
+    # resolution (the pipeline gate). The interactive path reads ``review_result``.
+    usage: UsageRecord | None = None
 
 
 def _one_line(value: str) -> str:
@@ -76,8 +84,11 @@ async def judge_residue_core(
     model_id: str | None,
     profile: str,
     cwd: str,
+    effort: Effort | None,
 ) -> JudgeLegResult:
     """Ask the judge for one status per residue finding.
+
+    ``effort`` is the judge alias's reasoning effort; ``None`` sends none (slice 420 D3).
 
     Invoked only when the residue is non-empty — round 1 and byte-identical
     rounds never reach here, which is what keeps the token cost proportional
@@ -109,6 +120,7 @@ async def judge_residue_core(
             inputs,
             profile=profile,
             model=model_id,
+            effort=effort,
         )
     except Exception:
         # Any transport failure is fail-closed: the gate reports UNKNOWN and a
@@ -127,10 +139,13 @@ async def judge_residue_core(
             "%d residue finding(s); leg fails closed",
             len(residue),
         )
-        return JudgeLegResult(failed=True, model=model_id, template=JUDGE_TEMPLATE_NAME)
+        return JudgeLegResult(
+            failed=True, model=model_id, template=JUDGE_TEMPLATE_NAME, review_result=result
+        )
 
     return JudgeLegResult(
         outcomes=statuses_to_outcomes(residue, statuses),
         model=model_id,
         template=JUDGE_TEMPLATE_NAME,
+        review_result=result,
     )

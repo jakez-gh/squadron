@@ -18,8 +18,10 @@ from pathlib import Path
 
 import pytest
 
+from squadron.pipeline.control_params import RUN_FIRST_HEAD
 from squadron.pipeline.executor import ExecutionStatus, PipelineResult, StepResult
 from squadron.pipeline.models import ActionResult, PipelineDefinition, StepConfig
+from squadron.pipeline.parent_conflict import ParentConflictPause
 from squadron.pipeline.state import (
     RUNNING_STATUS,
     ActiveItem,
@@ -228,6 +230,30 @@ class TestInitRun:
         run_id = state_manager.init_run("Test-Pipeline", {})
         state = state_manager.load(run_id)
         assert state.pipeline == "test-pipeline"
+
+
+class TestWorkingDirectory:
+    """RunState.working_directory records where a run started (#303)."""
+
+    def test_kept_across_a_resume(self, state_manager: StateManager, tmp_path: Path) -> None:
+        run_id = state_manager.init_run("pipe", {}, working_directory=str(tmp_path))
+        state_manager.finalize(
+            run_id,
+            PipelineResult(pipeline_name="pipe", status=ExecutionStatus.PAUSED, step_results=[]),
+        )
+
+        state_manager.claim(run_id, RunOwner.current(30))
+
+        assert state_manager.load(run_id).working_directory == str(tmp_path)
+
+    def test_a_file_without_it_reads_as_none(self, state_manager: StateManager, tmp_path: Path) -> None:
+        run_id = state_manager.init_run("pipe", {}, working_directory=str(tmp_path))
+        path = tmp_path / f"{run_id}.json"
+        raw = json.loads(path.read_text())
+        del raw["working_directory"]
+        path.write_text(json.dumps(raw))
+
+        assert state_manager.load(run_id).working_directory is None
 
 
 class TestPipelinePath:
@@ -896,6 +922,13 @@ class TestFindMatchingRun:
         assert match is not None
         assert match.params["slice"] == "191"
 
+    def test_ignores_the_first_head_the_run_recorded(self, state_manager: StateManager) -> None:
+        """The run records RUN_FIRST_HEAD itself (slice 429 D4); the caller never types it."""
+        self._create_paused_run(state_manager, "slice", {"slice": "191", RUN_FIRST_HEAD: "abc123"})
+        match = state_manager.find_matching_run("slice", {"slice": "191"}, status="paused")
+        assert match is not None
+        assert match.params[RUN_FIRST_HEAD] == "abc123"
+
     def test_returns_none_when_params_differ(self, state_manager: StateManager) -> None:
         self._create_paused_run(state_manager, "slice", {"slice": "191"})
         match = state_manager.find_matching_run("slice", {"slice": "192"}, status="paused")
@@ -1197,7 +1230,7 @@ def _make_pool_selection() -> object:
 
     return PoolSelection(
         pool_name="review",
-        selected_alias="minimax",
+        selected_alias="minimax31-flash",
         strategy="round-robin",
         step_name="design-0",
         action_type="dispatch",
@@ -1218,7 +1251,7 @@ class TestPoolSelectionLogging:
         assert len(state.pool_selections) == 1
         entry = state.pool_selections[0]
         assert entry["pool_name"] == "review"
-        assert entry["selected_alias"] == "minimax"
+        assert entry["selected_alias"] == "minimax31-flash"
         assert entry["strategy"] == "round-robin"
         assert entry["step_name"] == "design-0"
         assert entry["action_type"] == "dispatch"
@@ -1534,3 +1567,110 @@ class TestScanRuns:
         assert "JSONDecodeError" in by_id["run-junk"].reason
         assert "SchemaVersionError" in by_id["run-old"].reason
         assert all(u.mtime is not None for u in scan.unreadable)
+
+
+# ---------------------------------------------------------------------------
+# Slice 438: the parent-conflict pause record
+# ---------------------------------------------------------------------------
+
+
+def _conflict_pause(step_name: str = "revise-design") -> StepResult:
+    return StepResult(
+        step_name=step_name,
+        step_type="loop",
+        status=ExecutionStatus.PAUSED,
+        action_results=[],
+        iteration=2,
+        parent_conflict=ParentConflictPause(
+            question="Which wins?", review_file="r.md", resume_round=2, verdict="FAIL"
+        ),
+    )
+
+
+def test_a_state_file_without_the_conflict_keys_loads(tmp_path: Path) -> None:
+    stored = {
+        "schema_version": 5,
+        "run_id": "run-old",
+        "pipeline": "p",
+        "params": {},
+        "started_at": "2026-11-01T00:00:00Z",
+        "updated_at": "2026-11-01T00:00:00Z",
+        "status": "paused",
+        "checkpoint": {
+            "reason": "checkpoint",
+            "step": "design",
+            "verdict": "FAIL",
+            "paused_at": "2026-11-01T00:00:00Z",
+        },
+    }
+    (tmp_path / "run-old.json").write_text(json.dumps(stored))
+
+    checkpoint = StateManager(runs_dir=tmp_path).load("run-old").checkpoint
+
+    assert checkpoint is not None
+    assert (checkpoint.question, checkpoint.review_file, checkpoint.resume_round) == (
+        None,
+        None,
+        None,
+    )
+    assert not checkpoint.parent_conflict
+
+
+def test_a_pause_before_a_round_records_the_paused_reviews_verdict(tmp_path: Path) -> None:
+    mgr = StateManager(runs_dir=tmp_path)
+    run_id = mgr.init_run("p", {})
+
+    mgr.record_step_completed(run_id, _conflict_pause())
+
+    checkpoint = mgr.load(run_id).checkpoint
+    assert checkpoint is not None and checkpoint.parent_conflict
+    assert checkpoint.verdict == "FAIL"
+    assert (checkpoint.question, checkpoint.review_file, checkpoint.resume_round) == (
+        "Which wins?",
+        "r.md",
+        2,
+    )
+
+
+def test_paused_on_parent_conflict_names_only_the_paused_step(tmp_path: Path) -> None:
+    mgr = StateManager(runs_dir=tmp_path)
+    run_id = mgr.init_run("p", {})
+    mgr.record_step_completed(run_id, _conflict_pause())
+
+    state = mgr.load(run_id)
+
+    assert state.paused_on_parent_conflict("revise-design")
+    assert not state.paused_on_parent_conflict("revise-tasks")
+
+
+@pytest.mark.parametrize("status", [ExecutionStatus.COMPLETED, ExecutionStatus.FAILED])
+def test_a_newer_record_ends_the_parent_conflict_pause(tmp_path: Path, status: ExecutionStatus) -> None:
+    mgr = StateManager(runs_dir=tmp_path)
+    run_id = mgr.init_run("p", {})
+    mgr.record_step_completed(run_id, _conflict_pause())
+    mgr.record_step_completed(
+        run_id,
+        StepResult(step_name="revise-design", step_type="loop", status=status, action_results=[]),
+    )
+
+    assert not mgr.load(run_id).paused_on_parent_conflict("revise-design")
+
+
+def test_a_later_pause_of_another_kind_ends_the_parent_conflict_pause(tmp_path: Path) -> None:
+    mgr = StateManager(runs_dir=tmp_path)
+    run_id = mgr.init_run("p", {})
+    mgr.record_step_completed(run_id, _conflict_pause())
+    mgr.record_step_completed(
+        run_id,
+        StepResult(
+            step_name="revise-design",
+            step_type="loop",
+            status=ExecutionStatus.PAUSED,
+            action_results=[],
+        ),
+    )
+
+    state = mgr.load(run_id)
+
+    assert not state.paused_on_parent_conflict("revise-design")
+    assert state.checkpoint is not None and state.checkpoint.question is None

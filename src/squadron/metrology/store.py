@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -19,15 +20,19 @@ from pathlib import Path
 from typing import cast
 
 from squadron.config.manager import get_config
+from squadron.metrology.document_review_models import DocumentReviewRecord
 from squadron.metrology.errors import MetrologyStoreError
 from squadron.metrology.models import (
     RECORD_TYPE_AUDIT_FINDING,
     RECORD_TYPE_AUDIT_NOISE_FLOOR,
+    RECORD_TYPE_CODE_REVIEW,
     RECORD_TYPE_CODE_SNAPSHOT,
+    RECORD_TYPE_DOCUMENT_REVIEW,
     RECORD_TYPE_GRADUATED_CONFIG,
     RECORD_TYPE_PAIRWISE_JUDGMENT,
     RECORD_TYPE_PRODUCER_REPLAY,
     RECORD_TYPE_SAMPLE,
+    RECORD_TYPE_SLICE_RANGES,
     AuditNoiseFloor,
     AuditRun,
     GraduatedConfig,
@@ -42,6 +47,8 @@ from squadron.metrology.replay_models import (
     ProducerReplay,
     ReplayPhase,
 )
+from squadron.metrology.review_models import CodeReviewRecord
+from squadron.metrology.slice_range_models import SliceRanges
 from squadron.metrology.snapshot_models import CodeSnapshot
 
 _logger = logging.getLogger(__name__)
@@ -112,10 +119,32 @@ def generate_judgment_id(now: datetime | None = None) -> str:
     return f"pair-{stamp}-{uuid.uuid4().hex[:8]}"
 
 
+def _review_file_record_id(prefix: str, project_id: ProjectId, review_path: str) -> str:
+    project_digest = hashlib.sha256(project_id.value.encode("utf-8")).hexdigest()[:12]
+    path_digest = hashlib.sha256(review_path.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}-{project_digest}-{path_digest}"
+
+
+def code_review_record_id(project_id: ProjectId, review_path: str) -> str:
+    """The deterministic record id of an ingested code review: one per (project, path)."""
+    return _review_file_record_id("codereview", project_id, review_path)
+
+
+def document_review_record_id(project_id: ProjectId, review_path: str) -> str:
+    """The deterministic record id of an ingested document review: one per (project, path)."""
+    return _review_file_record_id("docreview", project_id, review_path)
+
+
 def snapshot_record_id(project_id: ProjectId, commit_sha: str) -> str:
     """The deterministic record id of a code snapshot: one per (project, commit)."""
     project_digest = hashlib.sha256(project_id.value.encode("utf-8")).hexdigest()[:12]
     return f"snapshot-{project_digest}-{commit_sha[:12]}"
+
+
+def slice_ranges_record_id(project_id: ProjectId) -> str:
+    """The deterministic record id of a project's slice ranges: one per project."""
+    project_digest = hashlib.sha256(project_id.value.encode("utf-8")).hexdigest()[:12]
+    return f"sliceranges-{project_digest}"
 
 
 def _judge_config_matches(stored: JudgeConfigId, wanted: JudgeConfigId) -> bool:
@@ -415,6 +444,54 @@ class MetrologyStore:
         judgments.sort(key=lambda j: j.created_at, reverse=True)
         return judgments
 
+    def write_record(self, record_id: str, record: MetrologyRecord) -> None:
+        """Atomically persist an already-enveloped record under *record_id*.
+
+        The public primitive for record types whose I/O lives outside this
+        module (benchmark records, slice 421 D3).
+        """
+        self._write_atomic(
+            self._record_path(record_id),
+            json.dumps(record.model_dump(mode="json"), indent=2),
+        )
+
+    def create_record(self, record_id: str, record: MetrologyRecord) -> None:
+        """Atomically create a record, failing with ``FileExistsError`` if it exists.
+
+        For versioned records two writers may both pick the next version; the loser must
+        see the winner's file instead of replacing it. The data lands on a uniquely named
+        temp file, then ``os.link`` publishes it only if the final path is free.
+        """
+        path = self._record_path(record_id)
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(record.model_dump(mode="json"), indent=2), encoding="utf-8")
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            raise MetrologyStoreError(f"Failed to write metrology record {path}: {exc}") from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def delete_record(self, record_id: str) -> bool:
+        """Remove the record stored under *record_id*; ``False`` when there was none.
+
+        The storage layer owns removal, as it owns writing: callers do not unlink record
+        paths themselves.
+        """
+        try:
+            self._record_path(record_id).unlink()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise MetrologyStoreError(f"Failed to delete metrology record {record_id}: {exc}") from exc
+        return True
+
+    def iter_records(self) -> Iterator[tuple[str, MetrologyRecord]]:
+        """Yield ``(record_id, record)`` for every readable file; corrupt ones warn and skip."""
+        return self._iter_records()
+
     def record_location(self, record_id: str) -> Path:
         """Where the record with *record_id* is (or would be) stored."""
         return self._record_path(record_id)
@@ -463,6 +540,117 @@ class MetrologyStore:
             snapshots.append(snapshot)
         snapshots.sort(key=lambda snap: snap.measured_at, reverse=True)
         return snapshots
+
+    def write_code_review(self, review: CodeReviewRecord) -> str:
+        """Envelope and persist an ingested code review; return its record id.
+
+        The id is deterministic per (project, review path), so re-ingesting a file
+        replaces its record in place (402 D5).
+        """
+        record_id = code_review_record_id(review.project_id, review.review_path)
+        if review.record_id != record_id:
+            raise MetrologyStoreError(
+                f"Code review id {review.record_id!r} does not match the record id "
+                f"{record_id!r} for this project and path"
+            )
+        record = MetrologyRecord(
+            schema_version=_SCHEMA_VERSION,
+            record_type=RECORD_TYPE_CODE_REVIEW,
+            code_review=review,
+        )
+        self._write_atomic(
+            self._record_path(record_id), json.dumps(record.model_dump(mode="json"), indent=2)
+        )
+        return record_id
+
+    def list_code_reviews(self, project_id: ProjectId) -> list[CodeReviewRecord]:
+        """Return a project's ingested code reviews, newest ``reviewed_at`` first.
+
+        Tolerantly skips an unreadable sibling with a WARNING, like the other list methods.
+        """
+        reviews: list[CodeReviewRecord] = []
+        for _, record in self._iter_records():
+            review = record.code_review
+            if review is None or record.record_type != RECORD_TYPE_CODE_REVIEW:
+                continue
+            if review.project_id.value != project_id.value:
+                continue
+            reviews.append(review)
+        reviews.sort(key=lambda item: item.reviewed_at, reverse=True)
+        return reviews
+
+    def write_document_review(self, review: DocumentReviewRecord) -> str:
+        """Envelope and persist an ingested document review; return its record id.
+
+        The id is deterministic per (project, review path), so re-ingesting a file
+        replaces its record in place.
+        """
+        record_id = document_review_record_id(review.project_id, review.review_path)
+        if review.record_id != record_id:
+            raise MetrologyStoreError(
+                f"Document review id {review.record_id!r} does not match the record id "
+                f"{record_id!r} for this project and path"
+            )
+        record = MetrologyRecord(
+            schema_version=_SCHEMA_VERSION,
+            record_type=RECORD_TYPE_DOCUMENT_REVIEW,
+            document_review=review,
+        )
+        self._write_atomic(
+            self._record_path(record_id), json.dumps(record.model_dump(mode="json"), indent=2)
+        )
+        return record_id
+
+    def list_document_reviews(self, project_id: ProjectId) -> list[DocumentReviewRecord]:
+        """Return a project's ingested document reviews, newest ``reviewed_at`` first."""
+        reviews: list[DocumentReviewRecord] = []
+        for _, record in self._iter_records():
+            review = record.document_review
+            if review is None or record.record_type != RECORD_TYPE_DOCUMENT_REVIEW:
+                continue
+            if review.project_id.value != project_id.value:
+                continue
+            reviews.append(review)
+        reviews.sort(key=lambda item: item.reviewed_at, reverse=True)
+        return reviews
+
+    def write_slice_ranges(self, ranges: SliceRanges) -> str:
+        """Envelope and persist a project's slice ranges; return the record id.
+
+        One record per project (403 D1): writing replaces the earlier record in place.
+        """
+        record_id = slice_ranges_record_id(ranges.project_id)
+        if ranges.record_id != record_id:
+            raise MetrologyStoreError(
+                f"Slice ranges id {ranges.record_id!r} does not match the record id "
+                f"{record_id!r} for this project"
+            )
+        record = MetrologyRecord(
+            schema_version=_SCHEMA_VERSION,
+            record_type=RECORD_TYPE_SLICE_RANGES,
+            slice_ranges=ranges,
+        )
+        self._write_atomic(
+            self._record_path(record_id), json.dumps(record.model_dump(mode="json"), indent=2)
+        )
+        return record_id
+
+    def get_slice_ranges(self, project_id: ProjectId) -> SliceRanges | None:
+        """Return the project's slice ranges, or None when none are stored.
+
+        A record that exists but cannot be read raises: a corrupt range record
+        is never treated as empty, because the next write would replace it.
+        """
+        path = self._record_path(slice_ranges_record_id(project_id))
+        if not path.exists():
+            return None
+        try:
+            record = self._load_raw(path)
+        except (OSError, ValueError, SchemaVersionError) as exc:
+            raise MetrologyStoreError(f"Unreadable slice ranges record {path}: {exc}") from exc
+        if record.record_type != RECORD_TYPE_SLICE_RANGES or record.slice_ranges is None:
+            raise MetrologyStoreError(f"Record {path} is not a slice ranges record")
+        return record.slice_ranges
 
     def load_record(self, sample_id: str) -> MetrologyRecord:
         """Load and validate one record by id.

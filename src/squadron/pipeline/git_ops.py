@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from squadron.config.manager import get_typed_config
 from squadron.integrations.context_forge import ContextForgeError, ContextForgeNotAvailable
 from squadron.review.git_utils import DEFAULT_DIFF_BASE, INTEGRATION_BRANCH_KEY, run_git
 
@@ -22,13 +23,31 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 # Output of ``git branch --show-current`` is empty when HEAD is detached.
-_DETACHED_HEAD = "(detached HEAD)"
+DETACHED_HEAD = "(detached HEAD)"
 
 
 class ConfigReader(Protocol):
     """The one cf capability the target reader needs (``ContextForgeClient`` satisfies it)."""
 
     def get_config(self, key: str) -> str: ...
+
+
+#: Config key bounding git commands that write, which run the repository's hooks (#381).
+GIT_WRITE_TIMEOUT_KEY = "pipeline.git_write_timeout_s"
+
+
+def run_git_write(args: list[str], *, cwd: str) -> subprocess.CompletedProcess[str] | None:
+    """``run_git`` for a commit or merge, whose hooks may run a whole test suite."""
+    return run_git(args, cwd=cwd, timeout=get_typed_config(GIT_WRITE_TIMEOUT_KEY, int, cwd))
+
+
+def index_lock_note(cwd: str) -> str:
+    """Whether a git command that never answered left ``index.lock`` behind."""
+    located = run_git(["rev-parse", "--git-path", "index.lock"], cwd=cwd)
+    if located is None or located.returncode != 0:
+        return "index.lock could not be checked"
+    lock = Path(cwd) / located.stdout.strip()
+    return f"index.lock exists at {lock}" if lock.exists() else "index.lock is not there"
 
 
 class GitEnvironmentError(Exception):
@@ -92,7 +111,7 @@ def current_branch(cwd: str) -> str:
     result = run_git(["branch", "--show-current"], cwd=cwd)
     if result is None or result.returncode != 0:
         raise GitEnvironmentError(f"cannot read the current branch: {_failure_text(result)}")
-    return result.stdout.strip() or _DETACHED_HEAD
+    return result.stdout.strip() or DETACHED_HEAD
 
 
 def verify_git_state(expected_branch: str, *, cwd: str) -> None:
@@ -116,7 +135,7 @@ def verify_git_state(expected_branch: str, *, cwd: str) -> None:
     if branch is None or branch.returncode != 0:
         problems.append(f"current branch read failed: {_failure_text(branch)}")
     else:
-        current = branch.stdout.strip() or _DETACHED_HEAD
+        current = branch.stdout.strip() or DETACHED_HEAD
         if current != expected_branch:
             problems.append(f"on {current}, expected {expected_branch}")
 

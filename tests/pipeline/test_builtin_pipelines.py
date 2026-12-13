@@ -6,16 +6,25 @@ passes with a CLI model override fails for every user who omits it.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 import squadron.cli.commands.run  # noqa: F401  # registers step and action types
 from squadron.data import data_dir
+from squadron.models.aliases import resolve_model_alias
 from squadron.pipeline.classification import classify_pipeline
+from squadron.pipeline.executor import resolve_placeholders
 from squadron.pipeline.intelligence.pools.backend import DefaultPoolBackend
 from squadron.pipeline.loader import load_pipeline, validate_pipeline
+from squadron.pipeline.loop_config import PARENT_CONFLICT_KEY, ParentConflictBehavior
+from squadron.pipeline.models import PipelineDefinition, StepConfig, ValidationError
 from squadron.pipeline.resolver import ModelResolver
+from squadron.pipeline.steps import bootstrap_step_types, get_step_type
+from squadron.providers.profiles import is_sdk_profile
 
 _BUILTIN_PIPELINES = sorted(p.stem for p in (data_dir() / "pipelines").glob("*.yaml"))
 
@@ -27,11 +36,17 @@ def test_builtin_pipelines_found() -> None:
 @pytest.mark.parametrize("name", _BUILTIN_PIPELINES)
 def test_builtin_pipeline_validates_and_classifies(name: str) -> None:
     definition = load_pipeline(name)
-    assert validate_pipeline(definition) == []
+    assert validate_pipeline(definition, cwd=".") == []
 
     pool_backend = DefaultPoolBackend()
     resolver = ModelResolver(pipeline_model=definition.model, pool_backend=pool_backend)
-    classify_pipeline(definition, resolver, pool_backend)
+    classify_pipeline(definition, resolver, pool_backend, cwd=".")
+
+
+@pytest.mark.parametrize("name", _BUILTIN_PIPELINES)
+def test_builtin_pipeline_passes_strict_validation(name: str) -> None:
+    """Slice 949 Success Criterion 8: no built-in carries a key its step type ignores."""
+    assert validate_pipeline(load_pipeline(name), strict=True, cwd=".") == []
 
 
 def test_implement_plan_params_and_shape() -> None:
@@ -40,7 +55,7 @@ def test_implement_plan_params_and_shape() -> None:
     assert definition.params == {
         "plan": "required",
         "model": "sonnet",
-        "review-model": "minimax",
+        "review-model": "haiku-line-pass",
         "max-revisions": "2",
         "pass-threshold": "review.pass",
         "accept-threshold": "review.concerns_or_better",
@@ -52,6 +67,106 @@ def test_implement_plan_params_and_shape() -> None:
     assert each.config["on_item_failure"] == "continue"
     body = [next(iter(s)) for s in each.config["steps"]]  # type: ignore[union-attr]
     assert body == ["summary", "branch", "implement", "dispatch", "loop", "devlog", "branch"]
+
+
+# (pipeline, the param that names its code reviewer, the shipped default) per D10 of slice 437.
+_CODE_REVIEWERS = [
+    ("P6", "review-model", "haiku-line-pass"),
+    ("implement", "review-model", "haiku-line-pass"),
+    ("implement-plan", "review-model", "haiku-line-pass"),
+    ("review", "model", "haiku-line-pass"),
+    # P56 and P456 also review documents, so their code reviewer has its own param (#390).
+    ("P56", "code-review-model", "haiku-line-pass"),
+    ("P456", "code-review-model", "haiku-line-pass"),
+]
+_CODE_REVIEWER_PARAM = {name: param for name, param, _ in _CODE_REVIEWERS}
+_DOCUMENT_REVIEWER_PARAM = "review-model"
+
+
+@pytest.mark.parametrize(("name", "param", "expected"), _CODE_REVIEWERS)
+def test_code_reviewer_default_of_each_pipeline(name: str, param: str, expected: str) -> None:
+    assert load_pipeline(name).params[param] == expected
+
+
+def _review_configs(value: object) -> list[dict[str, object]]:
+    """Every ``review: {template: ..., model: ...}`` mapping anywhere under *value*."""
+    found: list[dict[str, object]] = []
+    if isinstance(value, dict):
+        for key, child in value.items():  # type: ignore[union-attr]
+            if key == "review" and isinstance(child, dict) and "template" in child:
+                found.append(child)  # type: ignore[arg-type]
+            found.extend(_review_configs(child))
+    elif isinstance(value, list):
+        for child in value:  # type: ignore[union-attr]
+            found.extend(_review_configs(child))
+    return found
+
+
+_FIRST_REVIEWER_PARAM = "first-review-model"
+_FIRST_REVIEW_PIPELINES = ("P4", "P5", "P45", "P456", "P56")
+_UNCHANGED_PIPELINES = ("P2", "slices-plan", "tasks-plan", "P6", "implement", "implement-plan")
+_PHASE_STEPS = ("design", "tasks")
+
+
+def _phase_step_reviews(steps: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        step[key]["review"]  # type: ignore[index]
+        for step in steps
+        for key in _PHASE_STEPS
+        if key in step
+    ]
+
+
+def _loop_document_reviews(steps: list[dict[str, object]]) -> list[dict[str, object]]:
+    loops = [step["loop"] for step in steps if "loop" in step]
+    return [r for r in _review_configs(loops) if r["template"] != "code"]
+
+
+@pytest.mark.parametrize("name", _FIRST_REVIEW_PIPELINES)
+def test_first_review_loop_and_code_reviews_use_separate_params(name: str) -> None:
+    """Slice 435 D11 (replaces #390's rule that no document review uses a recipe): a design
+    or tasks step's own review uses first-review-model, a revise loop's document review uses
+    review-model, and the code reviews use code-review-model."""
+    params = load_pipeline(name).params
+    assert params[_FIRST_REVIEWER_PARAM] == "haiku-xhigh-x2"
+    assert params[_DOCUMENT_REVIEWER_PARAM] == "haiku-xhigh"
+    steps = _raw_steps(name)
+    first = _phase_step_reviews(steps)
+    assert first and {r["model"] for r in first} == {f"{{{_FIRST_REVIEWER_PARAM}}}"}
+    looped = _loop_document_reviews(steps)
+    assert looped and {r["model"] for r in looped} == {f"{{{_DOCUMENT_REVIEWER_PARAM}}}"}
+    if name in _CODE_REVIEWER_PARAM:
+        code = [r for r in _review_configs(steps) if r["template"] == "code"]
+        assert code and {r["model"] for r in code} == {f"{{{_CODE_REVIEWER_PARAM[name]}}}"}
+
+
+_DOCUMENT_PASS_PARAM = "document-pass-threshold"
+
+
+def _is_code_loop(loop: dict[str, object]) -> bool:
+    return any(r["template"] == "code" for r in _review_configs(loop))
+
+
+@pytest.mark.parametrize("name", _FIRST_REVIEW_PIPELINES)
+def test_document_loops_stop_at_concerns_and_code_loops_at_pass(name: str) -> None:
+    """A design or tasks loop stops once its review is CONCERNS or better, and its resolve
+    step applies what is left; a code loop still revises until PASS."""
+    params = load_pipeline(name).params
+    assert params[_DOCUMENT_PASS_PARAM] == "review.concerns_or_better"
+    loops = [step["loop"] for step in _raw_steps(name) if "loop" in step]
+    for loop in loops:
+        assert isinstance(loop, dict)
+        expected = "{pass-threshold}" if _is_code_loop(loop) else f"{{{_DOCUMENT_PASS_PARAM}}}"  # type: ignore[arg-type]
+        assert loop["until"] == expected
+    if not any(_is_code_loop(loop) for loop in loops):  # type: ignore[arg-type]
+        assert "pass-threshold" not in params
+    else:
+        assert params["pass-threshold"] == "review.pass"
+
+
+@pytest.mark.parametrize("name", _UNCHANGED_PIPELINES)
+def test_other_pipelines_declare_no_first_review_model(name: str) -> None:
+    assert _FIRST_REVIEWER_PARAM not in load_pipeline(name).params
 
 
 # ---------------------------------------------------------------------------
@@ -100,65 +215,152 @@ def _batch_body() -> list[dict[str, object]]:
     return each["each"]["steps"]  # type: ignore[index]
 
 
+def _with_code_reviewer_named(value: object, param: str) -> object:
+    """*value* with the placeholder of the pipeline's code-reviewer param made generic.
+
+    The param's name legitimately differs (#390); which steps use it must not.
+    """
+    if value == f"{{{param}}}":
+        return "{<code reviewer>}"
+    if isinstance(value, dict):
+        return {
+            k: _with_code_reviewer_named(v, param)
+            for k, v in value.items()  # type: ignore[union-attr]
+        }
+    if isinstance(value, list):
+        return [_with_code_reviewer_named(v, param) for v in value]  # type: ignore[union-attr]
+    return value
+
+
 @pytest.mark.parametrize("name", _SINGLE_SLICE_CODE_PIPELINES)
 def test_single_slice_code_pipelines_match_the_batch_body(name: str) -> None:
-    assert _normalize(_enter_through_merge(_raw_steps(name))) == _normalize(
-        _enter_through_merge(_batch_body())
+    own = _normalize(_enter_through_merge(_raw_steps(name)))
+    batch = _normalize(_enter_through_merge(_batch_body()))
+    assert _with_code_reviewer_named(own, _CODE_REVIEWER_PARAM[name]) == (
+        _with_code_reviewer_named(batch, _CODE_REVIEWER_PARAM["implement-plan"])
     )
 
 
 # ---------------------------------------------------------------------------
-# Squash placement (slice 948 D6)
+# Removed squash step
 # ---------------------------------------------------------------------------
 
-# (pipeline, [(index of the planning loop in the step list, squash kind)]); for the
-# batch pipelines the indices are inside the each body.
-_SQUASH_PLACEMENT: list[tuple[str, list[tuple[int, str]]]] = [
-    ("P4", [(1, "slice")]),
-    ("P5", [(1, "tasks")]),
-    ("P45", [(1, "slice"), (4, "tasks")]),
-    ("P456", [(1, "slice"), (4, "tasks")]),
-    ("P56", [(1, "tasks")]),
-    ("slices-plan", [(2, "slice")]),
-    ("tasks-plan", [(2, "tasks")]),
-]
+
+def test_no_builtin_pipeline_has_a_squash_step() -> None:
+    for path in sorted((data_dir() / "pipelines").glob("*.yaml")):
+        assert "squash:" not in path.read_text(), path.name
 
 
-def _steps(name: str) -> list[tuple[str, dict[str, object]]]:
-    """The pipeline's top-level steps, or its each body, as (type, config) pairs."""
+def test_a_pipeline_with_a_squash_step_is_told_to_delete_it() -> None:
+    definition = PipelineDefinition(
+        name="old",
+        description="",
+        params={},
+        steps=[StepConfig(step_type="squash", name="squash-0", config={})],
+    )
+    messages = [e.message for e in validate_pipeline(definition, cwd=".")]
+    assert any("removed in 0.24.12" in m and "delete it" in m for m in messages)
+
+
+# ---------------------------------------------------------------------------
+# Parent-conflict pause: design loops only (slice 438 D3, D4)
+# ---------------------------------------------------------------------------
+
+
+def _loops_asking_about_parent_conflicts(name: str) -> list[tuple[object, object]]:
+    """(loop name, revised artifact) of each loop in *name* that sets the key."""
+    found: list[tuple[object, object]] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            node = cast(dict[str, object], value)
+            if PARENT_CONFLICT_KEY in node:
+                assert node[PARENT_CONFLICT_KEY] == ParentConflictBehavior.CHECKPOINT
+                body = cast(list[dict[str, dict[str, object]]], node["steps"])
+                (revise,) = [step["dispatch"] for step in body if "dispatch" in step]
+                found.append((node.get("name"), revise.get("artifact")))
+            for child in node.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in cast(list[object], value):
+                walk(child)
+
+    walk(_raw_steps(name))
+    return found
+
+
+def test_only_the_design_loops_of_p4_p45_and_p456_pause_on_a_parent_conflict() -> None:
+    names = sorted(path.stem for path in (data_dir() / "pipelines").glob("*.yaml"))
+
+    asking = {name: found for name in names if (found := _loops_asking_about_parent_conflicts(name))}
+
+    assert asking == {
+        "P4": [(None, "design")],
+        "P45": [("revise-design", "design")],
+        "P456": [("revise-design", "design")],
+    }
+
+
+_PLAN_PIPELINES = ["slices-plan", "tasks-plan"]
+_NON_SDK_PRODUCER = "kimi3"
+
+
+def _nested_keys(value: object) -> Iterator[str]:
+    """Every mapping key at every depth: each/loop bodies, resolve and review blocks."""
+    if isinstance(value, dict):
+        for key, child in cast("dict[str, object]", value).items():
+            yield key
+            yield from _nested_keys(child)
+    elif isinstance(value, list):
+        for child in cast("list[object]", value):
+            yield from _nested_keys(child)
+
+
+@pytest.mark.parametrize("name", _PLAN_PIPELINES)
+def test_plan_pipeline_declares_no_allowed_tools(name: str) -> None:
+    """slice 268 D5: write steps get the default tools, reviews the template's."""
+    keys = {key for step in load_pipeline(name).steps for key in _nested_keys(step.config)}
+    # Proves the walk reached the nested blocks, so the absence below means something.
+    assert {"steps", "review", "resolve", "feedback"} <= keys
+    assert "allowed_tools" not in keys
+
+
+def _steps_at_every_depth(step: StepConfig) -> Iterator[StepConfig]:
+    """*step* and, for a container, every step nested in its body."""
+    yield step
+    inner_steps = getattr(get_step_type(step.step_type), "inner_steps", None)
+    for inner in inner_steps(step) if inner_steps is not None else []:
+        yield from _steps_at_every_depth(inner)
+
+
+def _errors_with_producer(name: str, model: str) -> list[ValidationError]:
+    """Strict validation of every step, nested ones included, with ``{model}`` resolved.
+
+    ``validate_pipeline`` neither reads an ``each`` body nor a ``{model}``
+    placeholder, so the steps are flattened and resolved here.
+    """
     definition = load_pipeline(name)
-    if definition.steps[0].step_type == "each":
-        body: list[dict[str, dict[str, object]]] = definition.steps[0].config["steps"]  # type: ignore[assignment]
-        return [next(iter(step.items())) for step in body]
-    return [(step.step_type, step.config) for step in definition.steps]
+    bootstrap_step_types()
+    params: dict[str, object] = {"model": model}
+    steps = [
+        replace(step, config=resolve_placeholders(step.config, params))
+        for top in definition.steps
+        for step in _steps_at_every_depth(top)
+    ]
+    return validate_pipeline(replace(definition, steps=steps), strict=True, cwd=".")
 
 
-@pytest.mark.parametrize(("name", "placements"), _SQUASH_PLACEMENT)
-def test_squash_follows_each_planning_loop(name: str, placements: list[tuple[int, str]]) -> None:
-    steps = _steps(name)
-    for loop_index, kind in placements:
-        assert steps[loop_index][0] == "loop"
-        squash_type, squash_config = steps[loop_index + 1]
-        assert squash_type == "squash"
-        assert squash_config["kind"] == kind
-    assert sum(1 for step_type, _ in steps if step_type == "squash") == len(placements)
+@pytest.mark.parametrize("name", _PLAN_PIPELINES)
+def test_plan_pipeline_validates_with_a_non_sdk_producer(name: str) -> None:
+    """slice 268 D5."""
+    _model_id, profile = resolve_model_alias(_NON_SDK_PRODUCER)
+    assert profile is not None and not is_sdk_profile(profile)
+    assert _errors_with_producer(name, _NON_SDK_PRODUCER) == []
 
 
-def _is_code_review_loop(step_type: str, config: dict[str, object]) -> bool:
-    body = config.get("steps") if step_type == "loop" else None
-    if not isinstance(body, list):
-        return False
-    return any(
-        isinstance(review := step.get("review"), dict) and review.get("template") == "code"  # type: ignore[union-attr]
-        for step in body  # type: ignore[union-attr]
-    )
-
-
-@pytest.mark.parametrize("name", ["P456", "P56", "P6"])
-def test_no_squash_follows_a_code_review_loop(name: str) -> None:
-    steps = _steps(name)
-    code_loops = [i for i, (t, c) in enumerate(steps) if _is_code_review_loop(t, c)]
-    assert code_loops, f"{name} has no code-review loop to check"
-    for index in code_loops:
-        following = steps[index + 1][0] if index + 1 < len(steps) else None
-        assert following != "squash"
+@pytest.mark.parametrize("name", _PLAN_PIPELINES)
+def test_plan_pipeline_producer_check_reaches_nested_steps(name: str) -> None:
+    """Control for the test above: a bad alias is reported by each producer step."""
+    fields = {error.field for error in _errors_with_producer(name, "no-such-alias")}
+    assert "steps[revise].model" in fields
+    assert len(fields) == 3  # the item reset, the phase step and the revise dispatch

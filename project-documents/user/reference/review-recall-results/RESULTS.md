@@ -1,0 +1,558 @@
+---
+docType: reference
+project: squadron
+dateCreated: 20261113
+dateUpdated: 20261123
+status: draft
+---
+
+# Code review recall: consolidated results
+
+Every results table and comparison from the review-recall benchmark, in one place. Method and how to run things: [review-recall-runbook.md](../review-recall-runbook.md). Cases: [review-recall-cases.md](../review-recall-cases.md). Newest batches go at the bottom of the relevant section here, not in the runbook.
+
+## How to read the numbers
+
+- **Known-bug recall** (and "known kept" for combs) is graded by the fix commits, so it does not depend on agent judgment. It is the column to trust most.
+- **Precision and REAL/noise columns** are agent grades (REAL, MINOR, FALSE, PREEXISTING, UNSURE), checked by a person on only two findings so far. Treat them as first-pass.
+- **Run counts:** one run per config unless a section says otherwise. A difference of one or two findings is noise.
+- **Comb terms:** REAL kept = REAL findings the comb kept, out of all REAL. Noise dropped = non-REAL findings the comb dropped, out of all non-REAL. Precision after = REAL kept / all kept. Known kept = known bugs kept.
+- **Cost bases:** `sub` = what the SDK reports on a Claude subscription (API-equivalent, not a charge). `Codex plan` = no per-call cost. `alias_pricing` = computed from our price table on OpenRouter calls (not billed).
+- **Regenerate:** `20261113-comb/comb.py score` (comb tables), `20261113-grid3/precision/score.py` (grid 3 tables), `20261112-grid2/precision/report.py` (grid 2 precision).
+
+## 1. Recall, grid 2 (10 cases, 14 known bugs, 3 runs per config)
+
+Source: 30 runs with 14 bugs. Hits on trading-ui-103's latent bug (found by every config) are shown with and without it.
+
+| Config | Bug-hits of 42 | Without u103 (of 39) | Runs with a hit (of 30) | Median tool calls | Cost/run | Time/run (median) | Verdicts |
+|---|---|---|---|---|---|---|---|
+| haiku-xhigh (sdk) | 16 | 13 | 14 | 34 | $0.62 sub | 368 s | 16 FAIL, 14 CONCERNS |
+| sol (codex) | 12 | 9 | 12 | not counted | $0.02 | 97 s | 26 FAIL, 4 CONCERNS |
+| sonnet-high (sdk) | 7 | 4 | 7 | 9.5 | $0.57 sub | 68 s | 27 CONCERNS, 2 FAIL, 1 PASS |
+| deepseek4-flash | 6 | 3 | 6 | 38 | $0.13 | 720 s | 24 CONCERNS, 4 FAIL, 2 PASS |
+| luna (codex) | 6 | 4 | 6 | not counted | $0.001 | 37 s | 29 CONCERNS, 1 FAIL |
+| sonnet no-tools (sdk) | 5 | 2 | 5 | 0 | $0.50 sub | 43 s | 30 CONCERNS |
+| sonnet (sdk) | 4 | 1 | 4 | 2 | $0.52 sub | 28 s | 28 CONCERNS, 2 PASS |
+
+Notes:
+- haiku-xhigh found both 307 bugs (the nested `phases` payload, and the `estimate_only` verdict 3 of 3) by reading the producer, the check the verification prompt asked for. It also found 921's blocking `mt-run` 3 of 3, and 921 B1 and a122 B2.
+- sol was second: 921's blocking `mt-run` 3 of 3 and squadron-932's early dispatch end 3 of 3. luna found amoeba-122 B2 and the 921 seed floor once each.
+- Nobody found 175's running-total cost, 188's inclusive candle window, 197's merged-slice check, or amoeba-122's `-p slice=N` argv (0 of 21 runs each).
+- Sonnet with no tools found almost as much as sonnet with tools (5 vs 4).
+- sol and haiku-xhigh issue FAIL often (26 and 16 of 30). High recall with many FAILs is not yet shown to be better.
+
+## 2. Precision, grid 2 (560 CONCERN/FAIL findings, 221 distinct issues, agent grades)
+
+Grades: `review-recall-results/20261112-grid2/precision/BRIEF.md`. Human check file: `precision/REVIEW.md` (not yet done).
+
+| Config | Findings | REAL | MINOR | FALSE | Precision | REAL per run | FAIL justified |
+|---|---|---|---|---|---|---|---|
+| haiku-xhigh | 235 | 57 | 166 | 2 | 24% | 1.9 | 13 of 23 |
+| sol | 91 | 72 | 18 | 0 | 79% | 2.4 | 30 of 50 |
+| sonnet-high | 128 | 24 | 103 | 1 | 19% | 0.8 | 2 of 3 |
+| sonnet | 106 | 13 | 87 | 4 | 12% | 0.4 | 0 of 0 |
+
+Notes:
+- Almost nothing is FALSE (7 of 560). The noise is MINOR: true but low value.
+- sol has the fewest findings and the most REAL ones. It found 41 REAL issues in total, 14 of them alone.
+- Spot checks by me against the code: 227-I12 (fixed later in `94beba1b`) and 175-I19. Both held.
+
+## 3. Grid 3, original 10 cases, run 1 (14 known bugs)
+
+Precision is agent-graded; known bugs are fix-commit graded. Cost column is per review; basis in the last column.
+
+| Config | Findings | Precision | Distinct REAL | Known bugs hit | Cost/review | Basis |
+|---|---|---|---|---|---|---|
+| haiku-xhigh | 73 | 26% | 19 | 6 | $0.53 | sub |
+| sol (codex) | 31 | 81% | 25 | 5 | n/a | Codex plan |
+| **sol-r** | **32** | **53%** | **17** | **3** | **$0.24** | alias_pricing |
+| sol-high (codex) | 32 | 75% | 24 | 2 | n/a | Codex plan |
+| hy4 | 66 | 20% | 13 | 4 | $0.35 | alias_pricing |
+| luna-r-high | 31 | 42% | 13 | 3 | $0.04 | alias_pricing |
+| luna-r-xhigh | 32 | 34% | 11 | 3 | $0.06 | alias_pricing |
+| minimax31-flash | 56 | 14% | 7 | 2 | $0.06 | alias_pricing |
+| sonnet-high | 38 | 16% | 6 | 2 | $0.52 | sub |
+| luna-xhigh (codex) | 15 | 33% | 5 | 2 | n/a | Codex plan |
+| deepseek4-flash | 24 | 38% | 9 | 1 | $0.12 | alias_pricing |
+| sonnet | 39 | 10% | 4 | 1 | $0.50 | sub |
+| sol-xhigh (codex) | 4 | 100% | 4 | 1 | n/a | Codex plan |
+
+Notes:
+- sol-r (OpenRouter, same model as Codex sol) came in well below Codex sol on this run: 53% vs 81% precision, 3 vs 5 known bugs. One run; provenance or effort may explain it, not checked.
+- luna at xhigh is not haiku-xhigh (3 vs 6 known bugs in grid 2). luna-r-high beats luna-r-xhigh. Effort high did not help sol (2 vs 5 known).
+- sol-xhigh has one review (307, run 1). Too few to rank.
+- minimax31-flash has the highest FALSE rate: 21% of its findings.
+- The cost column is recomputed from saved outputs for rows marked alias_pricing, and from the earlier notes for sub rows.
+
+## 4. Grid 3, new 7 cases, run 1 (7 known bugs)
+
+Context-forge and trading-engine cases. sol and sol-high now cover all 7 cases (graded 2026-11-14, section 13); luna and luna-xhigh are still partial.
+
+| Config | Cases with findings | Findings | Precision | Distinct REAL | Known bugs hit |
+|---|---|---|---|---|---|
+| sol (codex) | 7 | 15 | 53% | 8 | 2 |
+| minimax31-flash | 7 | 24 | 29% | 7 | 2 |
+| haiku-xhigh | 7 | 31 | 19% | 6 | 2 |
+| sol-high (codex) | 7 | 15 | 53% | 8 | 1 |
+| hy4 | 7 | 33 | 24% | 7 | 1 |
+| sonnet-high | 7 | 16 | 12% | 2 | 1 |
+| luna (codex) | 1 | 1 | 100% | 1 | 1 |
+| luna-r-xhigh | 6 | 11 | 36% | 4 | 0 |
+| luna-r-high | 6 | 10 | 40% | 4 | 0 |
+| luna-r | 6 | 6 | 50% | 3 | 0 |
+| luna-xhigh (codex) | 3 | 3 | 67% | 2 | 0 |
+| qwen38-27b | 5 | 7 | 14% | 1 | 0 |
+| sonnet | 5 | 14 | 0% | 0 | 0 |
+
+5 of 7 known bugs were found by someone. sol found context-forge-e984cea3's fence bug, and the sol family got a partial hit on cf5e840c B1, counted (see section 13). qwen38-27b finds about one finding per review and is weak as a reviewer.
+
+## 5. Comb test (run 1 of 4 reviewers, 40 reviews, 54 REAL, 14 known bugs)
+
+A comb reads one finished review's CONCERN/FAIL findings plus the code at head and marks each KEEP or DROP. Prompt and harness: section 9. Inputs: haiku-xhigh, sol, sonnet-high and sonnet on all 10 original cases.
+
+Aggregated over all four reviewers:
+
+| Comb | Calls | REAL kept | Noise dropped | Precision after | Known kept | Cost | Mean s/call |
+|---|---|---|---|---|---|---|---|
+| opus-high | 40 | 49/54 (91%) | 118/127 (93%) | 49/58 (84%) | 14/14 | $10.45 sub | 38 |
+| luna-r | 40 | 54/54 (100%) | 86/127 (68%) | 54/95 (57%) | 14/14 | $0.22 | 36 |
+| luna-r-high | 40 | 54/54 (100%) | 84/127 (66%) | 54/97 (56%) | 14/14 | $0.30 | 64 |
+| opus-medium | 40 | 47/54 (87%) | 116/127 (91%) | 47/58 (81%) | 13/14 | $11.72 sub | 30 |
+| qwen38-27b | 40 | 51/54 (94%) | 106/127 (83%) | 51/72 (71%) | 13/14 | $5.94 | 351 |
+| haiku-xhigh | 40 | 52/54 (96%) | 100/127 (79%) | 52/79 (66%) | 12/14 | $1.01 sub | 72 |
+| terra-r | 40 | 51/54 (94%) | 106/127 (83%) | 51/72 (71%) | 11/14 | $1.96 | 21 |
+| sol-r | 40 | 50/54 (93%) | 109/127 (86%) | 50/68 (74%) | 11/14 | $3.01 | 20 |
+| sol | 40 | 50/54 (93%) | 114/127 (90%) | 50/63 (79%) | 10/14 | Codex plan | 40 |
+| sol-high | 40 | 49/54 (91%) | 110/127 (87%) | 49/66 (74%) | 10/14 | Codex plan | 49 |
+| sonnet-high | 40 | 40/54 (74%) | 120/127 (94%) | 40/47 (85%) | 8/14 | $6.74 sub | 29 |
+| luna-r+opus-high (two-stage) | 40 | 47/54 (87%) | 121/127 (95%) | 47/53 (89%) | 12/14 | see note | 35 |
+
+Notes:
+- The two-stage row's cost ($28.96) is higher than opus-high alone ($10.45) on fewer findings. Not explained; do not use it until checked.
+- Mean s/call is the mean over calls, not the median the earlier table used.
+- Codex rows have no per-call cost.
+- Only opus-high is both safe (all known bugs kept) and clean. luna is safe and nearly free but keeps a third of the noise.
+- sonnet-high, the usual interactive comb, drops a quarter of the real issues and 6 of 14 known bugs.
+- The sol family drops known bugs on both Codex and OpenRouter, so it is the model, not the harness.
+- Effort high did not help sol or luna as a comb.
+
+Per reviewer: each cell is kept findings, precision after, known bugs kept.
+
+| Comb | haiku-xhigh (raw 73, 19 REAL, 26%, 6 known) | sol (raw 31, 25 REAL, 81%, 5 known) | sonnet-high (raw 38, 6 REAL, 16%, 2 known) | sonnet (raw 39, 4 REAL, 10%, 1 known) |
+|---|---|---|---|---|
+| haiku-xhigh | 32, 56%, 5 | 26, 92%, 4 | 12, 50%, 2 | 9, 44%, 1 |
+| luna-r | 36, 53%, 6 | 29, 86%, 5 | 17, 35%, 2 | 13, 31%, 1 |
+| luna-r+opus-high | 20, 85%, 5 | 23, 96%, 4 | 7, 71%, 2 | 3, 100%, 1 |
+| luna-r-high | 37, 51%, 6 | 30, 83%, 5 | 16, 38%, 2 | 14, 29%, 1 |
+| opus-high | 21, 86%, 6 | 24, 92%, 5 | 10, 60%, 2 | 3, 100%, 1 |
+| opus-medium | 20, 80%, 6 | 23, 96%, 5 | 9, 56%, 1 | 6, 67%, 1 |
+| qwen38-27b | 25, 76%, 6 | 28, 86%, 4 | 12, 42%, 2 | 7, 43%, 1 |
+| sol | 22, 73%, 3 | 27, 93%, 5 | 7, 71%, 1 | 7, 57%, 1 |
+| sol-high | 23, 65%, 3 | 28, 89%, 5 | 7, 71%, 1 | 8, 50%, 1 |
+| sol-r | 24, 67%, 4 | 28, 89%, 5 | 7, 71%, 1 | 9, 44%, 1 |
+| sonnet-high | 19, 79%, 5 | 20, 100%, 3 | 4, 75%, 0 | 4, 50%, 0 |
+| terra-r | 26, 65%, 4 | 27, 93%, 5 | 10, 50%, 1 | 9, 44%, 1 |
+
+Best pipeline so far (both single runs): haiku-xhigh review, then opus-high comb: 73 findings at 26% become 21 at 86%, all 6 known bugs kept. Two-stage luna-r then opus-high: 89% precision, 12 of 14 known.
+
+## 6. Qwen38-27b as a comb, detail
+
+- 40 of 40 reviews. One call (188, sonnet-high) hit an upstream idle timeout and was rerun.
+- Mean seconds per call: 275 to 439 across the four reviewers, against 17 to 92 for the other combs.
+- Its reviews came through the squadron review recovery path on every call (section 9); decisions come from the first reply.
+
+## 7. Costs and time, summary
+
+- SDK (`sub`) figures are what the SDK reports on a subscription. They are not charges.
+- OpenRouter figures are from our price table. OpenRouter balance and the monthly key cap are in section 10.
+- Codex figures are plan-based. A Codex ChatGPT window covered about 37 reviews before "workspace out of credits".
+- Seven haiku-xhigh reviews moved the Claude 5-hour meter about one point. The long interactive session was the largest Claude cost.
+- Grading cost: batch 1 (one agent per case, 135 findings) about 840k agent tokens, about 6k per finding. Batch 2 (5 agents, about 285 findings) about 660k, about 2.3k per finding.
+- OpenRouter cache hits were 81 to 89% already. Output and reasoning are about 64% of cost.
+- Batch variants (about 50% off, asynchronous up to 24 hours) fit single-shot jobs only: no-tools reviews, combs with code pasted in, grading. Tool-using reviews do not fit. Squadron has no batch support.
+
+## 8. Known limits
+
+- Precision is agent-graded. Two findings have been checked by hand.
+- One run per config for most rows. Runs 2 and 3 exist only for grid 2 precision and the grid 3 original cases in part.
+- The comb test uses run 1 of each reviewer.
+- Codex rows are incomplete except the sol family (runs 1 to 3, section 13); luna Codex rows are partial. Codex credits ran out.
+- Squadron's review recovery misfires on comb output (section 9). The fix is uncommitted.
+- Two costs do not add up and are unexplained: the two-stage comb row above, and the ~$0.03 vs $0.04 difference for luna-r-high between the earlier notes and the recomputed cost.
+
+## 9. The comb prompt
+
+- **File:** `review-recall-results/20261113-comb/comb.yaml`. Committed once in `9bc108a6`.
+- **What it asks:** for each finding, read the code it cites and answer KEEP or DROP. KEEP only if the claim is correct and describes a defect in changed code that would cause wrong behavior, a crash, wrong data, a hang, a security hole or a silent failure path, and should be fixed before merge. DROP for everything else: wrong claims, style, naming, docs, hardening against inputs that cannot arrive, performance points with no real effect, and code the change did not touch.
+- **Output:** one line per finding, `<finding-id>: KEEP|DROP — reason`. Read-only tools: read_file, list_files, grep.
+- **Status:** a first version written in this session. It has one committed revision and no tuning, and it has not been compared against any other prompt.
+- **Not your interactive comb prompt.** I could not find your interactive comb prompt anywhere in the repo or in your skills and commands. If it exists somewhere, the two should be diffed.
+- **Uncommitted changes today:**
+  - `comb.yaml` sets `output: decisions`.
+  - `comb.py` gives any finding with no verdict an explicit DROP with the reason "no verdict from comb; default DROP". No existing output hit this path.
+  - Squadron: a template `output` field. `decisions` skips the review recovery turn, which otherwise ran on every comb call (recovery turn used in 40 of 40 for most configs). Review templates default to `review` and are unchanged. Tests pass in `tests/review`, 1341 passed and 2 skipped. Pyright shows 16 errors in the touched test files, all on lines not written in this change.
+- **Not yet verified:** that the first-verdict-wins rule means the recovery turn never changed a decision. I have not diffed turn one against turn two.
+
+## 10. Open items
+
+- Grid 3 original cases: runs 2 and 3 for the configs in section 3, except the sol family (graded, section 13). The grading step needs an agent, so pass several cases per agent.
+- Codex runs when a window is fresh. Most of `jobs-codex.txt` is unfinished.
+- Qwen as a reviewer is weak. Qwen as a comb is credible on haiku's output (6 of 6 known bugs kept) but slow.
+- Check the two-stage cost row before quoting it.
+- Human check of grid 2 grades: `precision/REVIEW.md`, REAL and FALSE first.
+- Push decision. Nothing is pushed; `main` is about 20 commits ahead.
+- Raise the monthly cap on the OpenRouter key before the expensive screen (about $54 left of $100 at last check).
+
+## 11. Grader check, 30-item sample (2026-11-14)
+
+**Sample:** 30 issues from the grid 2 precision pass, stratified (REAL 12, MINOR 6, FALSE 7, PREEXISTING 3, UNSURE 2). Not a random sample. Regrades were Sonnet at medium and high effort, given the finding text only, with no earlier grade.
+
+**Agreement:**
+- Sonnet high matches the original grades on 25 of 30. Sonnet medium matches on 21 of 30.
+- The two regrades agree with each other on 23 of 30.
+- Ten items split the graders. Of those, code settles six and four are judgement calls (225-I4, 225-I1, 175-I3, 197-I15).
+
+**Decision errors, from checking the code:**
+- Sonnet medium read the tick universe as one product (225-I1 graded MINOR). It also got four settled items wrong: 197-I19, 197-I22, 188-I13, u103-I3.
+- Sonnet high matched every settled answer it covered.
+- The sorting agent called 197-I15 new code, but the call already existed in base. It also framed 175-I24 as a missing-test point, when the claim is a misroute that doesn't happen.
+- 175-I3 is PREEXISTING: the test predates the change and the diff doesn't touch its assertions.
+
+**Human labels so far** (judgement items plus a few settled ones): 175-I17 MINOR, 175-I24 FALSE, 197-I19 REAL, 225-I1 REAL, 225-I4 REAL. 175-I17 is contested: the sorting agent called it REAL because a hand-edited file can reach it.
+
+**Not an accuracy measure.** The ten disputed items were chosen for disagreement, so they can't give overall grader accuracy. Scoring them would show how graders handle contested cases.
+
+**Next, for an accuracy comparison:** a random sample across all graded items, with code-settled answers where the code decides. Compare Sonnet high against Opus and others. Opus needs your go-ahead.
+
+## 12. Random batches of graded issues (2026-11-13)
+
+**Method:** four seeded random batches of ten issues, drawn from the 221 grid 2 graded issues without replacement. Each batch went to one Sonnet high agent with the finding text only, no earlier grade. The agent settled an item from the code and the base-to-head diff, or escalated it. Each batch used about 130k to 150k subagent tokens, roughly 1% of the session meter.
+
+**Settled items:** 33 of 40. Of those, 30 match the original pass.
+- Batch 1: 8 of 10 agree. 175-I17 and 921-I9 differ.
+- Batch 2: 6 of 6 agree.
+- Batch 3: 8 of 9 agree. 197-I15 differs.
+- Batch 4: 8 of 8 agree.
+
+**Escalations resolved:** 197-I1 agrees with the original (REAL). 227-I5 agrees (MINOR). a122-I13 differs: the sorter says MINOR, because `journal_issue` refuses an entry without a `run_id`, so the claimed crash can't happen; the original said REAL.
+
+**Still open, with the grades that depend on them:**
+- **197-I15, ruled REAL:** a changed line with a pre-existing defect is REAL, because the change touched it. The original PREEXISTING grade is wrong under this rule.
+- **307-I1, ruled REAL:** a defect in a new mode is REAL, even when it repeats an existing mismatch. PREEXISTING applies only to code the change neither added nor touched.
+- **197-I14, decided:** plain `sq run --resume` after a halted batch is not a supported recovery. Item resume is the recovery. Graded MINOR: the state problem is real, but it only shows on a path nobody should use.
+- **921-I5, decided:** the cutover runs unattended. The repair runs as `manta-trading` via `sudo -u`, not root. Graded REAL. Needs a narrow sudoers alias on the host and in trading-data before the cutover.
+- **225-I11:** the config says mypy, and CI runs no type checker. Whether the original FALSE holds still needs a mypy run.
+- **921-I9, decided:** REAL. The freshness probe compares the refresh's finish time with the newest bar's `created_at`, so a bar written during a refresh can read as fresh when the refresh never saw it. Every mass check read is a minimum, so the result is a wrong FAIL, not a false PASS. Fix: compare against the refresh's start time (`last_run_started_at`). Original MINOR grade left in the data; this adjudication overrides it.
+
+**Batches 5 and 6 (added 2026-11-13):** two more seeded batches of ten, same method (Sonnet high, finding text only, no earlier grade). All 20 settled, none escalated. 19 agree with the original pass. The one disagreement is 307-I4: the original says REAL, the sorter says MINOR (loose attribution in a failure message; the failure itself fires correctly). Decided REAL: the over-session listing is wrong data, not a message. Subagent cost: batch 5 115,688 tokens, batch 6 122,632. Across all six batches: 53 settled, 49 agree (92%). **Opus, same 60 items** (batches 1–6, same brief, no earlier grades): 60 of 60 settled. Opus agrees with the original on 56 of 60 (93%). Opus and Sonnet high agree on 49 of 53 items both settled. Opus disagrees with the original on 921-I9 (Opus REAL), a122-I13 (Opus MINOR), a122-I15 (Opus REAL), and 197-I14 (Opus REAL, against the decision above).
+
+**Decided since:** 197-I14 (plain resume after a halt is not a supported recovery; graded MINOR, `197-graded.json` updated). 225-I11 checked: `mypy` passes on `status_reads.py` at head, and the project has no pyright config, so the original FALSE holds.
+
+## 13. Sol family, all runs (2026-11-14)
+
+**Method:** 160 CONCERN/FAIL findings from `sol`, `sol-high` and `sol-xhigh` reviews that no earlier grading covered (runs 2 and 3 of the original cases, plus all runs of the 7 new cases). Six Sonnet agents (about 540k subagent tokens in all), finding text only, each matching findings to existing issues or grading new ones. Brief: `20261113-grid3/precision/BRIEF-SOL.md`. Output: `precision/{case}-graded-sol.json`. Table: `20261113-grid3/precision/score.py`. Agent grades, not hand-checked.
+
+**Result:** 136 of 160 findings matched issues already graded. 24 findings fell into 11 new issues: 3 REAL, 6 MINOR, 1 PREEXISTING, 1 FALSE. Repeat runs found almost nothing new.
+
+All runs, per config:
+
+| Config | Case set | Reviews | Findings | REAL | MINOR | FALSE | PREEXISTING | Precision | Distinct REAL | Known bugs hit |
+|---|---|---|---|---|---|---|---|---|---|---|
+| sol | original (14 known) | 30 | 91 | 72 | 18 | 0 | 1 | 79% | 31 | 5 |
+| sol-high | original (14 known) | 30 | 100 | 73 | 25 | 2 | 0 | 73% | 33 | 4 |
+| sol-xhigh | original (14 known) | 1 | 4 | 4 | 0 | 0 | 0 | 100% | 4 | 1 |
+| sol | new (7 known) | 21 | 46 | 25 | 17 | 0 | 4 | 54% | 10 | 3 |
+| sol-high | new (7 known) | 21 | 50 | 27 | 19 | 0 | 4 | 54% | 11 | 3 |
+
+Notes:
+- sol finds the same 5 known bugs on the original cases in run 1 and across all 3 runs. sol-high goes from 2 (run 1) to 4 across 3 runs, so repeats help sol-high and not sol.
+- Precision on the new cases (54%) is well below the original cases (73 to 79%). Four PREEXISTING findings per config on the new cases, at most one on the original.
+- Known bugs on the new cases: both configs hit 3 of 7 (cf5e840c B1 partial, below), including context-forge-e984cea3 (fence detection; sol 3 of 3 runs, sol-high 2 of 3) and cfe9597a B1. Both miss cfafd8f7 B1 (`gateByReadiness` throw) and teccae5e B1.
+- cf5e840c B1 (state persisted `in_progress` before `renderFacts` throws): partial hit, **counted** (PM decision 2026-11-14, may be tightened later). sol runs 2 and 3 and sol-high run 1 point at the exact lines and say the failure comes after state was persisted, but propose only wrapping the error in `AdoptionError`, which leaves `in_progress` on disk. Graded as `cf5e840c-S2` (REAL, low confidence, known B1). The other N2 findings from other configs are about malformed TOML or guide reads and are not hits.
+- New REAL issues: cfe984ce-S1 (the fence bug, known), cf5e840c-S2 (the counted partial B1 hit) and 307-S1 (stale stored dataset edge refuses the cutover with a misleading message; low confidence, not verified).
+- sol-xhigh is one review. Not ranked.
+
+## 14. Design review, first pass (2026-11-15)
+
+**Method:** 9 cases from `../design-review-recall-cases.md` (8 slice designs and the 426 task breakdown), 25 known flaws. Each case was exported at its reviewed commit into a scratch repo with no history and no saved reviews. `sq review slice` (or `tasks`) ran with read tools against the parent document, once per model. Outputs, scripts and the graded hits: `20261115-design/` (`hits.json`). Hits were graded by reading each finding against the flaw list, by the same person who knew which model wrote it.
+
+| Model | Flaws found (of 25) | Needing code (of 11) | Document alone (of 12) | Concern and fail findings | Cost for 9 reviews | Median time |
+|---|---|---|---|---|---|---|
+| haiku-xhigh | 6 | 4 | 2 | 79 | $3.09 sub | 273 s |
+| opus-high | 5 | 3 | 2 | 30 | $10.20 sub | 96 s |
+| sonnet-high | 2 | 0 | 2 | 43 | $5.23 sub | 69 s |
+| sol | 2 | 0 | 2 | 31 | $0.21 | 56 s |
+
+Notes:
+- Found by any model: 8 of 25. haiku-xhigh with sol, or haiku-xhigh with opus-high, reach 7. Nobody found the two uncompletable tasks in the 426 breakdown.
+- Only haiku-xhigh and opus-high found flaws that need the code. They also made the most tool calls.
+- sol found one flaw nobody else did (425's rules hash inside a one-per-benchmark identity).
+- **Selection bias:** sonnet was the original reviewer of the six 42x designs, and haiku of the 426 task file. Those documents were committed after their review findings were addressed, so the flaws left in them are ones the original reviewer did not get fixed. On the two cases neither model first reviewed (915 and 302, 3 flaws): haiku-xhigh 3, opus-high 2, sonnet-high 0, sol 0.
+- One run per model, 9 cases, six of them from one initiative. Precision is not graded.
+
+## 15. Design review, 3 runs, six Claude configs (2026-11-16)
+
+**Method:** the same 9 cases and 25 flaws as section 14, `sq review` with read tools, 6 configs × 3 runs = 162 reviews (run 1 of haiku-xhigh, opus-high and sonnet-high reused from section 14; the other 135 new). Scripts, outputs and logs: `20261115-design/` (`run.sh`, `jobs.txt`, `out/`). Grading: nine Sonnet agents, one per case, blind (model names stripped, order shuffled, seed 20261116); each matched findings against that case's VALID flaws. Blind inputs, per-case `hits.json`, `map.json` (review id to config) and `score.py`: `20261115-design/grade/`. Agent grades, not hand-checked.
+
+| Config | Flaws found per run (of 25) | Found in any of 3 runs | Cost/run | Median time |
+|---|---|---|---|---|
+| haiku-xhigh | 5.3 (6, 4, 6) | 11 | $0.34 sub | 314 s |
+| opus-high | 5.3 (6, 4, 6) | 9 | $0.96 sub | 108 s |
+| fable-medium (claude-fable-5-2) | 4.3 (5, 5, 3) | 7 | $2.10 sub | 104 s |
+| opus-medium | 4.0 (4, 3, 5) | 6 | $0.79 sub | 76 s |
+| sonnet-high | 2.7 (2, 3, 3) | 4 | $0.48 sub | 74 s |
+| sonnet-medium | 2.3 (2, 3, 2) | 3 | $0.39 sub | 50 s |
+
+Notes:
+- 16 of 25 flaws were found by at least one run; 9 by none, including both uncompletable tasks in 426-tasks (0 of 18 reviews).
+- Pairs, run 1 each / 3 runs each: haiku-xhigh + opus-high 8 / 14; haiku-xhigh + fable-medium 8 / 11; opus-high + fable-medium 9 / 10. All six configs: 11 / 16.
+- Flaws found by exactly one config: haiku-xhigh 4, opus-high 3, opus-medium 1. Fable found none alone.
+- Effort matters for opus (high 5.3 against medium 4.0 per run) and not for sonnet.
+- Two flaws were found by almost every review (425 F3 by 17 of 18, 426 F5 by 18 of 18). Without them the table would separate less.
+- Selection bias from section 14 still applies: sonnet-5-5 originally reviewed the six 42x designs, so it is measured on flaws it did not get fixed.
+- Slice designs and one task breakdown only. No architecture documents.
+- haiku-xhigh and opus-high differ within noise; both are clearly above sonnet.
+
+## 16. Design review on mined cases, 6 configs (2026-11-17)
+
+**Method:** 43 cases with 82 VALID flaws mined from squadron, context-forge and migratory review history (19 arch, 32 slice, 31 tasks). Case sources: `design-review-recall-cases-2.md`, `-3.md`, `-context-forge.md`, `-migratory.md` in `reference/`; each case is the document at the commit that held it, exported to `wt/<case>` (scratch, not committed). `sq review` with read tools. Run 1: 6 configs × 43 = 258 reviews. Runs 2 and 3: haiku-xhigh, opus-high, opus-medium, fable-medium × 43 × 2 = 344 reviews (sonnet dropped after run 1). Scripts, outputs, logs: `20261116-mined/` (`run.sh`, `jobs.txt`, `jobs2.txt`, `out/`, `logs/`). Grading: 86 Sonnet agents, one per case per set, blind (names stripped, order shuffled, seeds 20261116 and 20261117). Inputs, `hits.json`, `map.json`: `20261116-mined/grade/` (run 1) and `grade2/` (runs 2 and 3). Combined table: `score_all.py`. Agent grades, not hand-checked.
+
+| Config | Per run (of 82) | Recall/run | Any of 3 runs | Arch (19) | Slice (32) | Tasks (31) |
+|---|---|---|---|---|---|---|
+| fable-medium | 46.3 (43, 49, 47) | 57% | 55 | 12.7 | 14.0 | 19.7 |
+| haiku-xhigh | 43.7 (42-45) | 53% | **58** | 9.7 | **16.0** | 18.0 |
+| opus-high | 42.7 (39-45) | 52% | 53 | 11.7 | 13.7 | 17.3 |
+| opus-medium | 38.7 (37-42) | 47% | 49 | 10.7 | 10.3 | 17.7 |
+| sonnet-high (1 run) | 33 | 40% | 33 | 11 | 13 | 9 |
+| sonnet-medium (1 run) | 32 | 39% | 32 | 9 | 13 | 10 |
+
+Per-kind columns are mean flaws found per run. Costs per review are in section 15 (haiku-xhigh $0.34, opus-medium $0.79, opus-high $0.96, fable-medium $2.10, sub).
+
+Notes:
+- 68 of 82 flaws found by at least one run; 14 by none. By kind: arch 18 of 19, slice 25 of 32, tasks 25 of 31.
+- Union across all runs: fable-medium + haiku-xhigh 66; haiku-xhigh + opus-high 66; fable-medium + opus-high 62; the four repeated configs 68; all six 68. Adding opus-medium or sonnet to fable + haiku adds nothing.
+- Sonnet is far behind on tasks (9-10 per run against 17-20), level on slice, slightly behind on arch.
+- Spread between runs of one config is 3-6 flaws, so fable-medium against haiku-xhigh per run (46.3 against 43.7) is within noise. Both sit above opus-medium.
+- Disagrees with section 15 on fable-medium (mid-pack there) and opus-high (tied first there). Section 15 had 25 flaws on 9 cases and sonnet-5-5 had reviewed six of the designs; this set has 43 cases from three repos.
+- 4 of the 43 cases come from response-edit pairs where the original review raised the flaws; the other 39 are flaws the original reviewer did not raise.
+- Slice designs are the weakest case for every config (best union 66%).
+- Recommendation from this data: haiku-xhigh as the cheap default review, fable-medium as a heavier second pass. Opus did not earn a place here.
+
+## 17. Writers, and fable-high as reviewer (2026-11-17)
+
+### Writers (design and tasks, `sq replay`)
+
+**Method:** `sq replay run` regenerates a slice's design or task breakdown in a sandbox under each producer config; reviewer fixed at haiku-xhigh, `--max-revisions 1`; `sq replay judge` with opus-high judges each pair of first drafts and the original in both orders. Scripts, logs, jobs and the saved report: `20261117-writers/` (`run.sh`, `stagger.sh`, `report-2026-11-17.txt`). The replay records themselves are in `~/.config/squadron/runs/replay-*.json`. Design: slices 924, 926, 929, 930, 931. Tasks: slices 924, 929, 930, 934. Slices were chosen from finished slices outside the review cases. Cost is API-equivalent on subscription.
+
+Design (19 pairs per config):
+
+| Writer | W-L-T | Strength | Cost/draft | Time |
+|---|---|---|---|---|
+| fable-medium | 14-2-3 | 4.57 | $4.88 | 16 min |
+| opus-high | 12-4-3 | 2.77 | $3.47 | 19 min |
+| original | 9-7-3 | 1.38 | | |
+| sonnet-high | 2-14-3 | 0.25 | $1.99 | 17 min |
+| haiku-xhigh | 2-12-2 | 0.23 | $0.95 | 21 min |
+
+Tasks (11 pairs for opus-high and original; fewer for the rest):
+
+| Writer | W-L-T | Notes |
+|---|---|---|
+| opus-high | 8-1-2 | 4 of 4 accepted |
+| fable-medium | 5-0-2 | only 2 drafts finished |
+| haiku-xhigh | 4-3-2 | 1 of 3 accepted |
+| sonnet-high | 1-5-0 | 1 of 3 failed outright |
+| original | 1-10-0 | |
+
+Notes:
+- Position consistency 84% on design (39 of 46) and 86% on tasks (19 of 22).
+- The judge model (opus-high) is also a contestant, so its own wins may be inflated; fable-medium still wins design.
+- Tasks: the strength fit did not converge (several configs won nearly every pair); use the W-L-T column.
+- Design: haiku-xhigh and sonnet-high lose to nearly everything and to the original. Haiku-xhigh is a good cheap reviewer (section 16) and a poor writer.
+- Tasks: every Claude writer except sonnet-high beat the original.
+- Parallel `sq replay run` calls collide in context-forge's project registry (`cf init` ENOENT on rename); starting jobs 20 s apart avoids it. Replay refuses slices whose start commit has a non-empty `.gitmodules` (slices before 2026-09-24).
+- A writer that ends its single revision round at FAIL is recorded as paused and counts against it.
+- Small sample: 5 design slices and 4 task slices, one judge.
+
+### fable-high as reviewer
+
+**Method:** the 43 mined cases of section 16, `sq review` with read tools, fable-high, 1 run. Graded blind with fable-medium and opus-high run 1 in the same batches as anchors (`20261116-mined/grade3/`, `score_fable_high.py`); 15 Sonnet agents, 3 cases each.
+
+| Config | Flaws found (of 82) | Arch (19) | Slice (32) | Tasks (31) |
+|---|---|---|---|---|
+| fable-high | 52 | 13 | 18 | 21 |
+| fable-medium | 49 | 14 | 14 | 21 |
+| opus-high | 43 | 12 | 14 | 17 |
+
+- Anchor check: grading the same fable-medium run again gave 49 (identical hits); opus-high 43 against 44 earlier.
+- fable-high found 3 more than fable-medium on one run, all of them slice flaws (18 against 14). The per-run spread of fable-medium over 3 runs was 43-49, so this is inside run-to-run noise.
+- One run only.
+
+## 18. Comb on design review, haiku-xhigh reviews (2026-11-17)
+
+**Method:** a comb marks each CONCERN/FAIL finding of one finished review KEEP or DROP after reading the document and its parent in `wt/<case>` (prompt `20261116-mined/comb/design_comb.yaml`, adapted from section 9's code comb: KEEP means a contradiction with the document itself, its parent or the code, an omitted success criterion, or an uncompletable or unsafe task). opus-high combed all 129 haiku-xhigh reviews (43 cases × 3 runs). Harness, outputs and scoring: `20261116-mined/comb/` (`design_comb.py run|score`). A finding is real if it hit one of the 82 graded flaws; valid findings outside the 82 count as noise, so precision is a lower bound.
+
+| Output | Findings | Real | Precision | Flaw hits (summed over runs) | Distinct flaws, any of 3 runs |
+|---|---|---|---|---|---|
+| haiku-xhigh raw | 1393 | 125 | 9% | 127 | 58 |
+| after opus-high comb | 531 | 97 | 18% | 99 | 51 |
+
+Notes:
+- The comb drops 62% of findings, keeps 78% of the real ones, and loses 7 of the 58 distinct flaws (3 arch, 2 slice, 2 tasks).
+- Per run, haiku-xhigh finds 42.3 flaws raw and 33.0 after the comb.
+- Cost $130 API-equivalent for 129 calls (about $1 each, 56 s mean), three times a haiku-xhigh review ($0.34). The section 5 code comb cost $0.26 per call; design combs read whole documents.
+- Section 5's opus-high comb on code reviews kept 91% of real findings; on design reviews it keeps 78%.
+- Decision (PM, 2026-11-17): no comb on design reviews; the fable-medium and pooled combs were skipped as the haiku result gave no reason to expect a different answer. A cheaper comb model was not tried.
+- Recommended design-review recipe from sections 16-18: haiku-xhigh as the cheap default, fable-medium as a heavier second pass, no comb.
+
+## 19. Cheap OpenRouter models as design reviewers (2026-11-17)
+
+**Method:** the 43 mined cases of section 16, `sq review` with read tools, run 1, for glm52, glm-flash, deepseek4-flash and minimax (172 reviews). haiku-xhigh and fable-medium run 1 were graded in the same batches as anchors. Blind grading as in section 16: 15 Sonnet agents, 3 cases each, names stripped, order shuffled (seed 20261119); brief `20261116-mined/grade4/BRIEF.md`, inputs, `hits.json`, `map.json` in `grade4/`, table `score_cheap.py`, runs `jobs4.txt`, `batch4.log`. Agent grades, not hand-checked. Costs are alias pricing for the OpenRouter models and provider-reported for the Claude anchors.
+
+| Config | Flaws of 82 | Arch (of 19) | Slice (of 32) | Tasks (of 31) | Findings per review | Cost per review | Median time |
+|---|---|---|---|---|---|---|---|
+| fable-medium (anchor) | 47 | 14 | 12 | 21 | 7.5 | $2.27 | 80 s |
+| haiku-xhigh (anchor) | 43 | 12 | 15 | 16 | 13.9 | $0.24 | 267 s |
+| glm-flash | 37 | 8 | 19 | 10 | 5.3 | $0.06 | 323 s |
+| deepseek4-flash | 33 | 7 | 13 | 13 | 7.3 | $0.06 | 340 s |
+| glm52 | 19 | 7 | 10 | 2 | 3.0 | $0.08 | 57 s |
+| minimax | 13 | 2 | 5 | 6 | 4.8 | $0.05 | 107 s |
+
+Notes:
+- The anchors reproduce section 16 (fable-medium 47 against 46.3 per run, haiku-xhigh 43 against 43.7), so the grading is steady.
+- glm-flash finds 37 for a quarter of haiku-xhigh's cost. It is the best of all six on slice designs (19), and weak on tasks (10 against 16 and 21) and arch (8 against 12 and 14).
+- Pairs, run 1 each: glm-flash plus fable-medium 61, glm-flash plus haiku-xhigh 55, fable-medium plus haiku-xhigh 55, fable-medium plus deepseek4-flash 56. glm-flash as a second reviewer matches fable-medium's contribution to haiku-xhigh for $0.06 against $2.27. All six configs together 68, the same union as section 16's six Claude configs.
+- minimax (13) and glm52 (19) are not worth a reviewer slot; four of 43 reviews from each returned no findings.
+- Precision is not measured; glm-flash raises fewer findings per review than haiku-xhigh (5.3 against 13.9).
+- One run per config; the run-to-run spread for one config is 3-6 flaws. glm-flash against deepseek4-flash (37 against 33) is inside it; both against minimax and glm52 are not.
+- Two cases (squadron-197-tasks, squadron-917-tasks) return a rule-based FAIL in 1-2 s for every model without calling it, and no model found their flaws.
+- Haiku-xhigh's cost here ($0.24) is below section 16's $0.34; the anchor batch ran on different days.
+
+## 20. More cheap and mid-price design reviewers (2026-11-18)
+
+**Method:** the 43 mined cases, `sq review` with read tools, run 1. All 43 cases: mimo, mimo-flash, hy4, hy4-flash, minimax31-flash, qwen38-flash, qwen38-27b, luna-r-high (344 reviews). A 15-case subset (every third case in `cases.tsv`; 3 arch, 9 slice and 10 task flaws, 22 in all): glm53, kimi3, qwen38, qwen38-max, terra-r through OpenRouter, and sol, luna, terra through the ChatGPT plan (120 reviews). haiku-xhigh, fable-medium and glm-flash run 1 are in the same grading batches as anchors. Blind grading as in section 16: 43 Sonnet agents, one per case, names stripped, order shuffled (seed 20261120); brief, inputs, `hits.json` and `map.json` in `20261116-mined/grade5/`, table `score_design5.py`, runs `jobs5.txt`, `jobs6.txt`, `jobs7.txt`. Agent grades, not hand-checked. Costs are alias pricing, per review; the Codex rows are API-equivalent where the saved output has a cost and `n/a` where it has none. The batch stopped once on a key spending limit and was rerun; finished reviews were kept.
+
+All 43 cases:
+
+| Config | Flaws of 82 | Arch (of 19) | Slice (of 32) | Tasks (of 31) | Findings per review | Cost per review |
+|---|---|---|---|---|---|---|
+| fable-medium (anchor) | 50 | 14 | 15 | 21 | | $2.27 |
+| hy4 | 45 | 13 | 14 | 18 | 7.4 | $0.19 |
+| haiku-xhigh (anchor) | 44 | 13 | 15 | 16 | 13.9 | $0.24 |
+| minimax31-flash | 43 | 10 | 20 | 13 | 9.2 | $0.04 |
+| mimo | 38 | 12 | 14 | 12 | 5.3 | $0.07 |
+| qwen38-flash | 38 | 11 | 15 | 12 | 8.2 | $0.06 |
+| glm-flash (anchor) | 37 | 8 | 19 | 10 | | $0.06 |
+| hy4-flash | 32 | 9 | 13 | 10 | 4.0 | $0.01 |
+| mimo-flash | 31 | 9 | 14 | 8 | 5.3 | $0.01 |
+| qwen38-27b | 27 | 10 | 9 | 8 | 4.2 | $0.15 |
+| luna-r-high | 16 | 2 | 6 | 8 | 3.9 | $0.01 |
+
+15-case subset (22 flaws, anchors scored on the same cases):
+
+| Config | Flaws of 22 | Arch (of 3) | Slice (of 9) | Tasks (of 10) | Cost per review |
+|---|---|---|---|---|---|
+| hy4 | 14 | 3 | 5 | 6 | $0.19 |
+| qwen38-max | 13 | 2 | 7 | 4 | $0.74 |
+| mimo | 13 | 3 | 6 | 4 | $0.07 |
+| minimax31-flash | 13 | 3 | 6 | 4 | $0.04 |
+| fable-medium (anchor) | 12 | 2 | 5 | 5 | $2.27 |
+| haiku-xhigh (anchor) | 12 | 2 | 5 | 5 | $0.24 |
+| kimi3 | 12 | 3 | 5 | 4 | $0.32 |
+| glm-flash (anchor) | 11 | 1 | 6 | 4 | $0.06 |
+| qwen38-flash | 11 | 1 | 5 | 5 | $0.06 |
+| hy4-flash | 11 | 2 | 5 | 4 | $0.01 |
+| qwen38 | 10 | 2 | 4 | 4 | $0.45 |
+| terra-r | 10 | 2 | 4 | 4 | $0.05 |
+| terra (ChatGPT plan) | 9 | 1 | 3 | 5 | n/a |
+| sol (ChatGPT plan) | 9 | 1 | 4 | 4 | $0.02 |
+| mimo-flash | 9 | 2 | 4 | 3 | $0.01 |
+| qwen38-27b | 7 | 2 | 3 | 2 | $0.15 |
+| glm53 | 6 | 1 | 2 | 3 | $0.40 |
+| luna-r-high | 5 | 0 | 3 | 2 | $0.01 |
+| luna (ChatGPT plan) | 2 | 1 | 0 | 1 | $0.00 |
+
+Notes:
+- The anchors reproduce earlier sections (fable-medium 50 against 47, haiku-xhigh 44 against 43, glm-flash 37 against 37 in section 19), so the grading is steady to within 3.
+- hy4 (45) and minimax31-flash (43) match haiku-xhigh (44). minimax31-flash does it for $0.04 against $0.24 and is the best of any config on slice designs (20 of 32). hy4 costs about as much as haiku-xhigh.
+- Pairs, run 1 each: haiku-xhigh plus minimax31-flash 58, plus hy4 55, plus glm-flash 55; fable-medium plus minimax31-flash 63 (fable-medium plus haiku-xhigh 58). haiku-xhigh, fable-medium and minimax31-flash together 67; all reviewers together 73 of 82. Nine flaws were found by no config.
+- mimo (38) and qwen38-flash (38) are close to glm-flash (37). hy4-flash (32, $0.008) and mimo-flash (31, $0.013) are the cheapest reviewers that still find about 40% of the flaws.
+- glm53 found 6 of 22 at $0.40 a review, below glm-flash (11) at $0.06 and about the level of the old glm52 (section 19). kimi3 12, qwen38 10 and qwen38-max 13 are no better than the cheap models for 5 to 20 times the cost.
+- The OpenAI models are weak on design review: sol 9 and terra 9 of 22 (terra-r 10), luna 2. terra and sol on the ChatGPT plan cost nothing extra; terra-r through OpenRouter is $0.05 a review.
+- luna-r-high (16) and qwen38-27b (27 and three reviews with no findings) are not worth a slot.
+- The subset table is 22 flaws from one run each. Differences of one or two flaws are noise; only the large gaps (hy4, mimo, minimax31-flash and qwen38-max against glm53, luna and qwen38-27b) carry weight.
+- Precision is not measured. hy4 and minimax31-flash raise 7.4 and 9.2 findings per review against haiku-xhigh's 13.9.
+- Two cases (squadron-197-tasks, squadron-917-tasks) return a rule-based FAIL in 1-2 s for every model without calling it, and no model found their flaws.
+
+## 21. Code review on a public benchmark (2026-11-22)
+
+Full tables, error analysis and scripts: [20261122-martian/RESULTS.md](20261122-martian/RESULTS.md). This section is the short form.
+
+**Method:** Martian's Code Review Bench (commit `23a35d0`): 50 public PRs, 139 bug-type golden comments (the "strict" profile). `sq review code` at each PR's head in a sandbox, findings converted to harness entries, judged by Claude Sonnet 4.5 through OpenRouter, from finding titles. One run per entry unless two are shown. Recall is golden comments found. Precision counts every finding that matches no golden comment as a false flag, including real defects the annotators did not list.
+
+| Entry | $/review | Recall | Precision | Critical + high (of 66) | False flags |
+|---|---|---|---|---|---|
+| haiku-xhigh, run 1 | $0.12 | 64.7% | 25.7% | 52 | 260 |
+| haiku-xhigh, run 2 | $0.12 | 59.7% | 23.8% | 47 | 266 |
+| haiku-xhigh run 1, behavior categories only (filtered afterwards) | $0.12 | 60.4% | 37.0% | 49 | 143 |
+| haiku-xhigh told to report behavior defects only | $0.12 | 53.2% | 37.6% | 43 | 123 |
+| fable-high | $1.43 | 64.0% | 27.5% | 52 | 235 |
+| sol-r | $0.13 | 43.9% | 43.0% | 40 | 81 |
+| plain haiku, no tools, line pass (`rules-line-pass.md`) | $0.01 | 41.7% | 47.5% | 32 | 64 |
+| **haiku-xhigh + line pass, behavior filter on both, run 1** | $0.13 | 69.1% | 33.4% | 55 | 191 |
+| **the same pair, run 2 of each reviewer** | $0.13 | 66.9% | 34.8% | 52 | 174 |
+| haiku-xhigh + sol-r | $0.25 | 66.2% | 21.7% | | 332 |
+| haiku-xhigh + sol-r after luna-r comb, shipped prompt | | 61.2% | 29.8% | 51 | 200 |
+| the same with the truth-only comb prompt | | 64.0% | 29.4% | 52 | 214 |
+| haiku-xhigh + sol-r after luna-r then opus-high (the recipe shipped until #389) | | 43.9% | 36.7% | 37 | 105 |
+
+Outside tools on the same judge, from the harness's stored results: augment 61.9% / 49.4%, copilot 61.9% / 31.4%, coderabbit 60.4% / 31.8%, cubic 59.7% / 52.9%, qodo-extended 58.3% / 53.6%, greptile 50.4% / 44.9%, bugbot 46.0% / 52.0%, devin 44.6% / 66.0%, claude-code 42.4% / 34.3%.
+
+- **The pair is the best squadron entry and it repeats.** It beat its own haiku-xhigh run both times, by 4 and 7 points of recall and 8 and 11 of precision. Its two runs differ by 2 points of recall; haiku-xhigh's by 5. Critical items still swing with the haiku-xhigh half (11 and 8 of 12). Either pair run finds 105 of 139 (75.5%). It is not built as a recipe: slice 437.
+- **Run-to-run spread for one reviewer is about five points of recall and four critical items.** Read every single-run row with that.
+- **fable-high ties haiku-xhigh at twelve times the cost.**
+- **Filter categories afterwards; do not tell the reviewer to leave them out.** Same precision, ten fewer hits when told.
+- **The opus-high comb drops true findings for being unimportant:** 29 of the 85 real hits luna-r had kept, 5 of them critical; in 28 of the 29 its reason agreed the claim was true. The comb prompt asked which findings "should be fixed before merge". The truth-only prompt (now the shipped `comb.yaml`, 6778d02a) dropped 10, all as disputes of fact.
+- **The benchmark's precision understates true precision.** Three truth-only verifiers from three families (opus-high, sol-r, fable-high) checked haiku-xhigh's 230 behavior findings. All three kept 166: 72 hits and 93 that match no golden comment. Agreement orders the findings (45% matching the key at 3 of 3, 12% at 0 of 3) but does not separate them. Nobody has checked the 93 by hand.
+- **Greptile's own one-bug-per-PR list:** haiku-xhigh finds 30 of 50.
+- **Decided (PM, 2026-11-22):** stop shipping recipes that end in an opus-high comb (#389, done in 32089d9d and 6778d02a); do not drop real findings to raise a benchmark's precision.
+- **Not done:** Opus 4.5 and GPT-5.2 as judges on a final entry. Every number here is from one judge model.
+
+## 22. Re-cut of the stored review data (2026-11-22)
+
+Detail and scripts: [20261122-recut/README.md](20261122-recut/README.md). No new model calls: the 1,281 graded design reviews of sections 16-20 and the grid 2 code grades, joined with each review's recorded tool calls, tokens and time. Agent grades.
+
+- **Reading decides the flaws that need the code.** Each of the 82 flaws is tagged by what finding it needs: 35 the code, 29 the document alone, 18 the document and its parent. On document-alone flaws every Claude config hits 61-79%. On code-needing flaws: sonnet 17%, opus-high 26%, haiku-xhigh 33%, fable-high 46%. By tool calls in the review: 0-3 calls 8%, 4-7 18%, 8-15 37%, 16-30 47%.
+- **Severity labels do not sort document findings:** 74-100% of real hits are labelled CONCERN or NOTE, so keeping FAIL only loses most of them. On code (grid 2) FAIL is 87% REAL for haiku-xhigh and CONCERN 17%.
+- **Different reviewers beat repeats of one:** four cheap reviewers (haiku-xhigh, minimax31-flash, hy4, mimo) find 32 of 39 material flaws for $0.53, 71% when the set is picked on half the cases and scored on the other half; haiku-xhigh three times finds 28.
+- **Votes rank, they do not filter,** and an opus-high comb on document reviews costs $1 a call.
+
+## 23. Document reviews on the current templates (2026-11-22)
+
+Detail and scripts: [20261122-reading/README.md](20261122-reading/README.md).
+
+**Method:** the 43 mined cases of section 16 reviewed again on squadron 0.24.37, whose slice, tasks and arch templates changed on 2026-11-21 (#382: the whole document in the prompt, criteria that say to open the code, a per-section list of what was checked). 258 reviews. Compared with the stored 0.24.31 reviews of the same four reviewers. 18 Opus agents graded old and new reviews blind in the same piles; the stored reviews' new grades match their 2026-11-16 grades on 169 hits, with 2 dropped and 7 added.
+
+| Reviewer | Need code (35): stored to new | All (82) | Material (39) | Median tool calls | $/review |
+|---|---|---|---|---|---|
+| haiku-xhigh | 13 to 27 and 24 | 42 to 62 and 57 | 20 to 30 and 23 | 11 to 42 | $0.23 to $0.33 |
+| sonnet-high | 7 to 26 and 24 | 36 to 57 and 54 | 18 to 27 and 24 | 5 to 26 | $0.47 to $0.45 |
+| opus-high | 9 to 26 | 43 to 64 | 19 to 29 | 8 to 30 | $0.94 to $1.25 |
+| fable-high | 19 to 32 | 55 to 67 | 26 to 30 | 16 to 40 | $2.86 to $3.06 |
+
+By document kind, all flaws found, stored to new:
+
+| Reviewer | Arch (19) | Slice design (32) | Tasks (31) |
+|---|---|---|---|
+| haiku-xhigh | 11 to 12 and 12 | 15 to 29 and 25 | 16 to 21 and 20 |
+| sonnet-high | 12 to 11 and 10 | 14 to 26 and 26 | 10 to 20 and 18 |
+| opus-high | 13 to 14 | 13 to 30 | 17 to 20 |
+| fable-high | 15 to 15 | 18 to 30 | 22 to 22 |
+
+- **The earlier document-review numbers (sections 14-20) are from the old templates and are stale for the four reviewers above.** The other configs in those sections have not been rerun.
+- **The gain is the reading:** flaws that need the code doubled or tripled; flaws findable from the document alone did not move.
+- **The reviewers are now close.** sonnet-high was the weakest and is within a few flaws of haiku-xhigh. haiku-xhigh on the current templates finds more than fable-high did on the old ones at a ninth of the cost.
+- **The gain is in slice designs and task files. Architecture reviews did not move.** They also read less (sonnet-high 5 to 6 tool calls there), and against this key reading little cost them nothing: 13 of the 19 architecture flaws are in the document or its parent. The architecture key is too small to say more.
+- **Two documents were never reviewed by a model** (`squadron-197-tasks`, `squadron-917-tasks`: the task gate returns its own FAIL), so the scores are in effect out of 78 flaws in both versions.
+- **Sets, over those 78:** haiku-xhigh twice 68 ($0.66); haiku-xhigh + sonnet-high 67 ($0.78); haiku-xhigh + fable-high 72 ($3.39); fable-high alone 67 ($3.06).
+- **Precision is not measured.** Findings raised rose about 60% (haiku-xhigh 14 to 22 a review, sonnet-high 7 to 12). How many of the added findings are real is the open question.
+- **Limits:** one stored run against one or two new ones; two squadron versions, so it does not say which template change did the work; agent grades.

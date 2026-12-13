@@ -16,10 +16,12 @@ from rich import print as rprint
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 
 from squadron.cli.commands.cwd_resolution import resolve_repo_cwd
+from squadron.cli.commands.param_parsing import STRAY_PARAM_COMMAND
+from squadron.cli.commands.review_model_param import PARAM_OPTION_HELP, resolve_review_model
+from squadron.cli.commands.review_recipe import CliPersist, CliRecipeReview, run_recipe_cli
 from squadron.cli.commands.review_revise import (
     refuse_revise_model_without_max,
     run_review_revise,
@@ -41,10 +43,18 @@ from squadron.models.aliases import (
     require_known_model,
     resolve_model_alias,
 )
+from squadron.pipeline.actions import ActionType
 from squadron.pipeline.actions.judge import judge_verdict
+from squadron.pipeline.actions.review_recipe import recipe_isolation_failure
 from squadron.project_rules.errors import ProjectRulesError
 from squadron.providers.errors import ProviderError
-from squadron.review.addressed.judge import JUDGE_TEMPLATE_NAME
+from squadron.recipes.model_ref import (
+    RecipeRef,
+    ReviewModelError,
+    resolve_review_model_ref,
+)
+from squadron.recipes.recipe_search import production_recipe_dirs
+from squadron.review.document_target import DocumentKind, slice_for_document
 from squadron.review.git_utils import (
     DiffRangeUnresolvedError,
     DiffSpecError,
@@ -67,13 +77,12 @@ from squadron.review.persistence import (
     save_review_result,
 )
 from squadron.review.profile_resolution import resolve_review_profile, review_profile_source
-from squadron.review.resolution import Resolution, ResolutionResult, resolve_review
-from squadron.review.resolution_evidence import ResolutionError
 from squadron.review.review_client import run_review_with_profile
 from squadron.review.rules import (
     ReviewRules,
     RulesSource,
     extract_diff_paths,
+    guide_rules_dir,
     load_review_rules,
     resolve_rules_dir,
 )
@@ -91,6 +100,9 @@ from squadron.review.templates import (
 
 _logger = logging.getLogger(__name__)
 
+#: The step name the CLI gives an isolation refusal, which a pipeline names after its step.
+CLI_STEP_NAME = "sq review"
+
 review_app = typer.Typer(
     name="review",
     help="Run review workflows using built-in templates.",
@@ -104,11 +116,10 @@ _VERDICT_COLORS: dict[Verdict, str] = {
     Verdict.UNKNOWN: "dim",
 }
 
-_RESOLUTION_COLORS: dict[Resolution, str] = {
-    Resolution.ADDRESSED: "bright_green",
-    Resolution.UNADDRESSED: "red",
-    Resolution.UNKNOWN: "dim",
-}
+#: What ``sq review code`` reviews a diff with when no flag or config names a model: the
+#: recipe P6 gates with. The ``code`` template's own model stays ``haiku-xhigh``, because it
+#: is part of the template hash and changing it would re-identify every stored stage (437).
+CODE_DIFF_REVIEW_MODEL = "haiku-line-pass"
 
 _MODEL_OPTION_HELP = (
     "Model override (e.g. opus, sonnet). A name that is not a known alias is "
@@ -402,6 +413,7 @@ def _save_and_report(
     name_suffix: str | None = None,
     project_name: str | None = None,
     json_stdout: bool = False,
+    saved_paths: list[Path] | None = None,
 ) -> bool:
     """Persist a review, reporting either where it landed or why it did not.
 
@@ -432,6 +444,8 @@ def _save_and_report(
         _report_console(json_stdout).print(f"[red]Review not saved: {escape(str(exc))}[/red]")
         return False
     _report_console(json_stdout).print(f"[green]Saved review to {escape(str(path))}[/green]")
+    if saved_paths is not None:
+        saved_paths.append(Path(path))
     return True
 
 
@@ -512,7 +526,14 @@ def load_review_rules_or_exit(
     message names the file, so a traceback adds nothing (slice 935 review F003).
     """
     try:
-        return load_review_rules(template_name, rules_dir, file_paths, manual_rules_content, cwd)
+        return load_review_rules(
+            template_name,
+            rules_dir,
+            file_paths,
+            manual_rules_content,
+            cwd,
+            guide_rules_dir=guide_rules_dir(cwd) if cwd is not None else None,
+        )
     except ProjectRulesError as exc:
         rprint(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
@@ -561,6 +582,22 @@ def _resolve_slice_number(num: str) -> SliceInfo:
     except (ContextForgeError, ValueError) as exc:
         rprint(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
+
+
+def _slice_for_path(path: str, kind: DocumentKind) -> SliceInfo | None:
+    """The slice a conventionally named input path belongs to (#142), or None.
+
+    None leaves the review unsaved, which the save step reports as not persistable.
+    """
+    try:
+        return slice_for_document(
+            path, kind, lambda index: resolve_slice_info(ContextForgeClient(), index)
+        )
+    except (ContextForgeNotAvailable, ContextForgeError, ValueError) as exc:
+        # The review still runs and its result still prints; only the save is lost,
+        # and this says why.
+        _logger.warning("Could not match %s to a slice, so the review will not be saved: %s", path, exc)
+        return None
 
 
 def _reject_unknown_alias(
@@ -619,12 +656,8 @@ def _resolve_model_and_profile(
     return alias_model or raw_model, choice.name
 
 
-def _resolve_model(
-    flag: str | None,
-    template: ReviewTemplate | None = None,
-    template_name: str | None = None,
-) -> str | None:
-    """Resolve model: CLI flag → per-template config → global config → template default.
+def _configured_model(flag: str | None, template_name: str | None) -> str | None:
+    """The model a flag or config names: CLI flag → per-template config → global config.
 
     Per-template config keys follow the pattern ``default_model_{template}``
     (e.g. ``default_model_arch``, ``default_model_code``).
@@ -641,11 +674,30 @@ def _resolve_model(
             pass
     # Global default
     config_val = get_config("default_model")
-    if isinstance(config_val, str):
-        return config_val
+    return config_val if isinstance(config_val, str) else None
+
+
+def _resolve_model(
+    flag: str | None,
+    template: ReviewTemplate | None = None,
+    template_name: str | None = None,
+) -> str | None:
+    """Resolve model: CLI flag → per-template config → global config → template default."""
+    configured = _configured_model(flag, template_name)
+    if configured is not None:
+        return configured
     if template is not None and template.model is not None:
         return template.model
     return None
+
+
+def _code_review_model(flag: str | None, *, recipe_can_run: bool) -> str | None:
+    """The model ``sq review code`` runs: flag and config as for any review, then the
+    line-pass recipe where it can run. ``None`` leaves the ``code`` template's own model."""
+    configured = _configured_model(flag, BuiltinReviewTemplate.CODE.value)
+    if configured is not None or not recipe_can_run:
+        return configured
+    return CODE_DIFF_REVIEW_MODEL
 
 
 def _run_revise_loop_if_requested(
@@ -699,6 +751,55 @@ def _gate_task_parts(part_inputs: list[dict[str, str]]) -> dict[str, ReviewResul
         raise typer.Exit(code=1) from exc
 
 
+def _classify_or_exit(
+    name: str | None,
+    profile_flag: str | None,
+    template: ReviewTemplate,
+    inputs: dict[str, str],
+    no_tools: bool,
+) -> RecipeRef | None:
+    """A ``RecipeRef`` for a recipe name, else ``None``; a bad name or a refused recipe
+    prints the error and exits 1 before any call (slice 434, D2)."""
+    if name is None:
+        return None
+    try:
+        ref = resolve_review_model_ref(
+            name,
+            profile_source=review_profile_source(profile_flag is not None, template),
+            search_dirs=production_recipe_dirs(Path(inputs.get("cwd") or ".")),
+            template=template,
+            has_diff=bool(inputs.get("diff")),
+            explicit_profile=profile_flag,
+            no_tools=no_tools,
+        )
+    except ReviewModelError as exc:
+        rprint(f"[red]Error: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from None
+    if not isinstance(ref, RecipeRef):
+        return None
+    # The same per-reviewer `tools: false` check a pipeline review step gets (#306).
+    refusal = recipe_isolation_failure(
+        ref.recipe, action_type=ActionType.REVIEW, step_name=CLI_STEP_NAME
+    )
+    if refusal is not None:
+        rprint(f"[red]Error: {escape(str(refusal.error))}[/red]")
+        raise typer.Exit(code=1)
+    return ref
+
+
+def _require_persist(
+    persist: CliPersist[SaveOutcome] | None, ref: RecipeRef
+) -> CliPersist[SaveOutcome]:
+    """Only the subcommands that hand over their save step run recipes."""
+    if persist is None:
+        rprint(
+            f"[red]Error: recipe '{escape(ref.recipe.name)}' is not supported here; recipe "
+            "reviews run from sq review code, pr, slice, tasks and arch.[/red]"
+        )
+        raise typer.Exit(code=1)
+    return persist
+
+
 def _run_review_command(
     template_name: str,
     inputs: dict[str, str],
@@ -716,6 +817,8 @@ def _run_review_command(
     convention_root: str | None = None,
     setting_sources_override: list[str] | None = None,
     language_rules: tuple[str, ...] = (),
+    persist: CliPersist[SaveOutcome] | None = None,
+    changed_files: tuple[str, ...] = (),
 ) -> ReviewResult:
     """Common logic for running a review and displaying results.
 
@@ -769,6 +872,25 @@ def _run_review_command(
     # collapses it to a model id, after which the alias metadata is
     # unrecoverable (slice 266).
     alias_name = _resolve_model(model_flag, template, template_name)
+    recipe = _classify_or_exit(alias_name, profile_flag, template, inputs, no_tools)
+    if recipe is not None:
+        review = CliRecipeReview(
+            template=template,
+            inputs=inputs,
+            rules_content=rules_content,
+            verbosity=verbosity,
+            no_tools=no_tools,
+            language_rules=selected_rules,
+            persist=_require_persist(persist, recipe),
+            changed_files=list(changed_files),
+        )
+        result = run_recipe_cli(recipe, review, json_stdout=output == OutputMode.JSON)
+        display_result(result, output, output_path, verbosity)
+        if verbosity >= 1 and output != OutputMode.JSON and result.recipe is not None:
+            rprint(escape(result.recipe.stage_section))
+        if result.verdict is Verdict.UNKNOWN:
+            raise typer.Exit(code=1)
+        return result
     allows_tools = model_allows_tools(alias_name)
     max_output_tokens = model_max_output_tokens(alias_name)
     effort = model_effort(alias_name)
@@ -877,7 +999,7 @@ async def _execute_review(
 # ---------------------------------------------------------------------------
 
 
-@review_app.command("slice")
+@review_app.command("slice", **STRAY_PARAM_COMMAND)
 def review_slice(
     ctx: typer.Context,
     input_file: str = typer.Argument(help="Document to review (or slice number)"),
@@ -886,6 +1008,7 @@ def review_slice(
     ),
     cwd: str | None = typer.Option(None, "--cwd", help="Working directory (default: config or .)"),
     model: str | None = typer.Option(None, "--model", help=_MODEL_OPTION_HELP),
+    param: list[str] | None = typer.Option(None, "--param", "-p", help=PARAM_OPTION_HELP),
     no_tools: bool = typer.Option(
         False,
         "--no-tools",
@@ -910,6 +1033,7 @@ def review_slice(
     rules_dir_flag: str | None = typer.Option(None, "--rules-dir", help="Rules directory override"),
 ) -> None:
     """Run a slice design review."""
+    model = resolve_review_model(model, param)
     _run_revise_loop_if_requested(
         ctx,
         BuiltinReviewTemplate.SLICE,
@@ -929,6 +1053,8 @@ def review_slice(
             raise typer.Exit(code=1)
         input_file = slice_info["design_file"]
         against = slice_info["arch_file"]
+    else:
+        slice_info = _slice_for_path(input_file, DocumentKind.SLICE)
 
     if not against:
         rprint("[red]Error: --against is required when not using a slice number.[/red]")
@@ -944,6 +1070,27 @@ def review_slice(
         "against": against,
         "cwd": review_cwd,
     }
+
+    def save(result: ReviewResult, paths: list[Path]) -> SaveOutcome:
+        return _resolve_save_outcome(
+            no_save=no_save,
+            # Bound before the closure so the narrowing survives into it: a checker
+            # cannot carry `persistable=... is not None` across the lambda boundary.
+            target=slice_info,
+            save=lambda info: _save_and_report(
+                result,
+                "slice",
+                SliceTarget(info, cwd=review_cwd, rules_source=rules_source),
+                as_json=use_json,
+                json_stdout=output == OutputMode.JSON,
+                input_file=input_file,
+                project_name=info["project"],
+                saved_paths=paths,
+            ),
+            review_type="slice",
+        )
+
+    persist = CliPersist(save)
     result = _run_review_command(
         "slice",
         inputs,
@@ -956,26 +1103,10 @@ def review_slice(
         rules_dir=resolved_rules_dir,
         failure_target=slice_info,
         no_save=no_save,
+        persist=persist,
     )
 
-    outcome = _resolve_save_outcome(
-        no_save=no_save,
-        # Bound before the closure so the narrowing survives into it: a checker
-        # cannot carry `persistable=... is not None` across the lambda boundary.
-        target=slice_info,
-        save=lambda info: _save_and_report(
-            result,
-            "slice",
-            SliceTarget(info, cwd=review_cwd, rules_source=rules_source),
-            as_json=use_json,
-            json_stdout=output == OutputMode.JSON,
-            input_file=input_file,
-            project_name=info["project"],
-        ),
-        review_type="slice",
-    )
-
-    _exit_on(result.verdict, outcome)
+    _exit_on(result.verdict, persist.run(result))
 
 
 def _arch_slice_info(index: int, input_file: str) -> SliceInfo:
@@ -1002,11 +1133,12 @@ def _arch_slice_info(index: int, input_file: str) -> SliceInfo:
     )
 
 
-@review_app.command("arch")
+@review_app.command("arch", **STRAY_PARAM_COMMAND)
 def review_arch(
     input_file: str = typer.Argument(help="Architecture document to review (path or initiative index)"),
     cwd: str | None = typer.Option(None, "--cwd", help="Working directory (default: config or .)"),
     model: str | None = typer.Option(None, "--model", help=_MODEL_OPTION_HELP),
+    param: list[str] | None = typer.Option(None, "--param", "-p", help=PARAM_OPTION_HELP),
     no_tools: bool = typer.Option(
         False,
         "--no-tools",
@@ -1025,6 +1157,7 @@ def review_arch(
     rules_dir_flag: str | None = typer.Option(None, "--rules-dir", help="Rules directory override"),
 ) -> None:
     """Review an architecture document on its own merits."""
+    model = resolve_review_model(model, param)
     arch_index: int | None = None
     if input_file.isdigit():
         arch_index = int(input_file)
@@ -1043,21 +1176,16 @@ def review_arch(
     # never reaches that closure, and without a target there is nothing to
     # name the failure artifact after.
     arch_failure_target = _arch_slice_info(arch_index, input_file) if arch_index is not None else None
-    result = _run_review_command(
-        "arch",
-        inputs,
-        output,
-        output_path,
-        verbosity,
-        model_flag=model,
-        profile_flag=profile,
-        no_tools=no_tools,
-        rules_dir=resolved_rules_dir,
-        failure_target=arch_failure_target,
-        no_save=no_save,
-    )
 
-    def _save_arch(index: int) -> bool:
+    def save(result: ReviewResult, paths: list[Path]) -> SaveOutcome:
+        return _resolve_save_outcome(
+            no_save=no_save,
+            target=arch_index,
+            save=lambda index: _save_arch(result, index, paths),
+            review_type="arch",
+        )
+
+    def _save_arch(result: ReviewResult, index: int, paths: list[Path]) -> bool:
         # Always ArchTarget, never SliceTarget. The reuse of arch_failure_target
         # that stood here was unreachable in its SliceTarget branch's negation:
         # this closure runs only when arch_index is not None, which is exactly
@@ -1076,25 +1204,36 @@ def review_arch(
             json_stdout=output == OutputMode.JSON,
             input_file=input_file,
             project_name=cf_project_name(),
+            saved_paths=paths,
         )
 
-    outcome = _resolve_save_outcome(
+    persist = CliPersist(save)
+    result = _run_review_command(
+        "arch",
+        inputs,
+        output,
+        output_path,
+        verbosity,
+        model_flag=model,
+        profile_flag=profile,
+        no_tools=no_tools,
+        rules_dir=resolved_rules_dir,
+        failure_target=arch_failure_target,
         no_save=no_save,
-        target=arch_index,
-        save=_save_arch,
-        review_type="arch",
+        persist=persist,
     )
 
-    _exit_on(result.verdict, outcome)
+    _exit_on(result.verdict, persist.run(result))
 
 
-@review_app.command("tasks")
+@review_app.command("tasks", **STRAY_PARAM_COMMAND)
 def review_tasks(
     ctx: typer.Context,
     input_file: str = typer.Argument(help="Task breakdown file to review (or slice number)"),
     against: str | None = typer.Option(None, "--against", help="Parent slice design to review against"),
     cwd: str | None = typer.Option(None, "--cwd", help="Working directory (default: config or .)"),
     model: str | None = typer.Option(None, "--model", help=_MODEL_OPTION_HELP),
+    param: list[str] | None = typer.Option(None, "--param", "-p", help=PARAM_OPTION_HELP),
     no_tools: bool = typer.Option(
         False,
         "--no-tools",
@@ -1126,6 +1265,7 @@ def review_tasks(
     persisted under its own ``part-N`` suffix. The command's exit
     code reflects the worst verdict across all parts.
     """
+    model = resolve_review_model(model, param)
     _run_revise_loop_if_requested(
         ctx,
         BuiltinReviewTemplate.TASKS,
@@ -1151,6 +1291,7 @@ def review_tasks(
         against = slice_info["design_file"]
     else:
         task_file_paths = [input_file]
+        slice_info = _slice_for_path(input_file, DocumentKind.TASKS)
 
     if not against:
         rprint("[red]Error: --against is required when not using a slice number.[/red]")
@@ -1169,7 +1310,9 @@ def review_tasks(
     parts = review_parts(task_file_paths)
     part_inputs = [{"input": part.input_path, "against": against, "cwd": review_cwd} for part in parts]
 
-    def _save_part(part_result: ReviewResult, path: str, suf: str | None) -> SaveOutcome:
+    def _save_part(
+        part_result: ReviewResult, path: str, suf: str | None, paths: list[Path] | None = None
+    ) -> SaveOutcome:
         def _save(info: SliceInfo) -> bool:
             return _save_and_report(
                 part_result,
@@ -1180,6 +1323,7 @@ def review_tasks(
                 input_file=path,
                 name_suffix=suf,
                 project_name=info["project"],
+                saved_paths=paths,
             )
 
         return _resolve_save_outcome(
@@ -1208,6 +1352,9 @@ def review_tasks(
             )
         # The suffix is bound before the run so a provider failure lands in this
         # part's own slot, the same one its success path would write.
+        persist = CliPersist(
+            lambda r, paths, task_path=task_path, suffix=suffix: _save_part(r, task_path, suffix, paths)
+        )
         result = _run_review_command(
             "tasks",
             inputs,
@@ -1221,16 +1368,17 @@ def review_tasks(
             failure_target=slice_info,
             no_save=no_save,
             failure_name_suffix=suffix,
+            persist=persist,
         )
         results.append((task_path, result))
         # Every part is saved before the next runs: the reviews have already been
         # paid for, so a later part's failure must not cost this one.
-        outcome = _worst_outcome(outcome, _save_part(result, task_path, suffix))
+        outcome = _worst_outcome(outcome, persist.run(result))
 
     _exit_on(Verdict(worst_verdict(str(r.verdict) for _, r in results)), outcome)
 
 
-@review_app.command("code")
+@review_app.command("code", **STRAY_PARAM_COMMAND)
 def review_code(
     ctx: typer.Context,
     slice_number: str | None = typer.Argument(
@@ -1246,6 +1394,7 @@ def review_code(
     rules_dir_flag: str | None = typer.Option(None, "--rules-dir", help="Rules directory override"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Suppress all rule injection"),
     model: str | None = typer.Option(None, "--model", help=_MODEL_OPTION_HELP),
+    param: list[str] | None = typer.Option(None, "--param", "-p", help=PARAM_OPTION_HELP),
     no_tools: bool = typer.Option(
         False,
         "--no-tools",
@@ -1274,11 +1423,13 @@ def review_code(
     ),
 ) -> None:
     """Run a code review."""
+    model = resolve_review_model(model, param)
     _run_revise_loop_if_requested(
         ctx,
         BuiltinReviewTemplate.CODE,
         slice_number,
-        model=model,
+        # --max needs a slice index, and a slice's diff range is what the recipe reviews.
+        model=_code_review_model(model, recipe_can_run=True),
         revise_model=revise_model,
         max_rounds=max_rounds,
         cwd=cwd,
@@ -1349,9 +1500,10 @@ def review_code(
     # Pre-flight: a range with nothing reviewable in it must not reach the
     # model. Deliberately outside the rules-dir branch below — a review with no
     # rules directory needs this guard just as much (issue #62).
+    changed_files: list[str] = []
     if diff:
         try:
-            assert_reviewable_scope(diff, review_cwd, exclude_patterns)
+            changed_files = assert_reviewable_scope(diff, review_cwd, exclude_patterns)
         except EmptyScopeError as exc:
             rprint(f"[red]Error: {escape(str(exc))}[/red]")
             raise typer.Exit(code=1) from exc
@@ -1398,6 +1550,24 @@ def review_code(
         inputs["diff"] = diff
     if exclude_patterns:
         inputs["diff_exclude_patterns"] = ",".join(exclude_patterns)
+
+    def save(result: ReviewResult, paths: list[Path]) -> SaveOutcome:
+        return _resolve_save_outcome(
+            no_save=no_save,
+            target=slice_info,
+            save=lambda info: _save_and_report(
+                result,
+                "code",
+                SliceTarget(info, cwd=review_cwd, rules_source=rules_source),
+                as_json=use_json,
+                json_stdout=output == OutputMode.JSON,
+                project_name=info["project"],
+                saved_paths=paths,
+            ),
+            review_type="code",
+        )
+
+    persist = CliPersist(save)
     result = _run_review_command(
         "code",
         inputs,
@@ -1405,7 +1575,11 @@ def review_code(
         output_path,
         verbosity,
         rules_content,
-        model_flag=model,
+        # A recipe is refused with no diff, --no-tools or --profile; those reviews keep the
+        # template's single reviewer.
+        model_flag=_code_review_model(
+            model, recipe_can_run=bool(diff) and not no_tools and profile is None
+        ),
         profile_flag=profile,
         no_tools=no_tools,
         failure_target=slice_info,
@@ -1416,23 +1590,11 @@ def review_code(
         # rules onto content that already has them (issue #24).
         rules_dir=None,
         language_rules=tuple(language_rules),
+        persist=persist,
+        changed_files=tuple(changed_files),
     )
 
-    outcome = _resolve_save_outcome(
-        no_save=no_save,
-        target=slice_info,
-        save=lambda info: _save_and_report(
-            result,
-            "code",
-            SliceTarget(info, cwd=review_cwd, rules_source=rules_source),
-            as_json=use_json,
-            json_stdout=output == OutputMode.JSON,
-            project_name=info["project"],
-        ),
-        review_type="code",
-    )
-
-    _exit_on(result.verdict, outcome)
+    _exit_on(result.verdict, persist.run(result))
 
 
 @review_app.command("list")
@@ -1448,102 +1610,3 @@ def review_list() -> None:
     max_name_len = max(len(t.name) for t in templates)
     for t in templates:
         rprint(f"  {escape(t.name.ljust(max_name_len))}  {escape(str(t.description))}")
-
-
-def _resolve_judge_model(model_flag: str | None, profile_flag: str | None) -> tuple[str | None, str]:
-    """Resolve the resolve-path judge's model and profile from the CLI flags.
-
-    Same cascade every other review command uses — flag → per-template config →
-    global config → template default, with alias expansion — so the judge is
-    selected the same way here as anywhere else.
-    """
-    load_all_templates()
-    template = get_template(JUDGE_TEMPLATE_NAME)
-    return _resolve_model_and_profile(model_flag, profile_flag, template, JUDGE_TEMPLATE_NAME)
-
-
-def _display_resolution(result: ResolutionResult, verbosity: int) -> None:
-    """Per-finding table, then where the artifact landed and what it concluded."""
-    console = Console()
-    color = _RESOLUTION_COLORS.get(result.resolution, "dim")
-
-    header = Text(f"Resolution: {result.review_path.name}", style="bold")
-    header.append("  ", style="dim")
-    header.append(result.resolution.value, style=f"bold {color}")
-    console.print(Panel(header, expand=False))
-
-    if result.outcomes:
-        table = Table(show_header=True, header_style="bold")
-        table.add_column("Finding")
-        table.add_column("Status")
-        table.add_column("Settled by")
-        if verbosity >= 1:
-            table.add_column("Note")
-        for outcome in result.outcomes:
-            row = [outcome.finding_id, outcome.status.value, outcome.screen.value]
-            if verbosity >= 1:
-                row.append(outcome.note or "")
-            table.add_row(*row)
-        console.print(table)
-    else:
-        console.print("  No CONCERN+ findings were in scope.", style="dim")
-
-    base = result.base or "unresolved"
-    source = result.base_source.value if result.base_source is not None else "not needed"
-    console.print(f"  measured against {escape(str(base))} ({escape(str(source))})", style="dim")
-    rprint(f"[green]Wrote resolution to {escape(str(result.artifact_path))}[/green]")
-    rprint(f"resolution: {escape(str(result.resolution.value))}")
-
-
-@review_app.command("resolve")
-def review_resolve(
-    index: int = typer.Argument(..., help="Slice number whose review to resolve (e.g. 305)"),
-    review_type: str | None = typer.Argument(
-        None, help="Review type (e.g. code, slice); inferred when only one review exists"
-    ),
-    cwd: str | None = typer.Option(None, "--cwd", help="Project directory (default: config or .)"),
-    model: str | None = typer.Option(None, "--model", help="Judge model override (e.g. opus)"),
-    profile: str | None = typer.Option(
-        None,
-        "--profile",
-        help="Provider profile (e.g. openrouter, openai, local, sdk)",
-    ),
-    no_judge: bool = typer.Option(
-        False, "--no-judge", help="Run the deterministic screens only; never consult the judge"
-    ),
-    since: str | None = typer.Option(
-        None, "--since", help="Git ref to measure from, overriding the review's reviewedSha"
-    ),
-    verbose: int = typer.Option(0, "--verbose", "-v", count=True, help="Verbosity level (-v, -vv)"),
-) -> None:
-    """Record whether a prior review's findings were addressed.
-
-    Writes a resolution artifact beside the review and never edits the review
-    itself. Exits 0 on ADDRESSED so the command composes in a shell; UNADDRESSED
-    and UNKNOWN both exit 1 — an answer that could not be reached is not a pass.
-    """
-    verbosity = _resolve_verbosity(verbose)
-    review_cwd, _, _ = _resolve_review_cwd(cwd, None)
-
-    model_id, resolved_profile = _resolve_judge_model(model, profile)
-
-    try:
-        result = asyncio.run(
-            resolve_review(
-                index,
-                review_type,
-                model_id=model_id,
-                profile=resolved_profile,
-                no_judge=no_judge,
-                since=since,
-                cwd=review_cwd,
-            )
-        )
-    except (ResolutionError, OSError) as exc:
-        rprint(f"[red]Error: {escape(str(exc))}[/red]")
-        raise typer.Exit(code=1) from exc
-
-    _display_resolution(result, verbosity)
-
-    if result.resolution != Resolution.ADDRESSED:
-        raise typer.Exit(code=1)

@@ -63,10 +63,57 @@ def effort_sent_by_profile(profile_name: str, effort: Effort | None) -> Effort |
     return effort if get_provider(provider).capabilities.applies_effort else None
 
 
+def output_budget_sent_by_profile(profile_name: str, tokens: int | None) -> int | None:
+    """The output budget a call on ``profile_name`` sends: the alias value only if applied.
+
+    The same gate dispatch applies (``applies_output_budget``), for callers that must
+    record what went on the wire before any call is made (slice 420 D6).
+    """
+    provider = get_profile(profile_name).provider
+    ensure_provider_loaded(provider)
+    return tokens if get_provider(provider).capabilities.applies_output_budget else None
+
+
+def _parse_effort(value: object) -> Effort | None:
+    """A stored effort as ``Effort | None``; raises on anything unrecognized.
+
+    Run state is persisted as JSON, so a stored value is a string; case and padding are
+    ignored. Reading an unknown value as ``None`` would file the run under "not sent".
+    """
+    if value is None or isinstance(value, Effort):
+        return value
+    if isinstance(value, str) and value.strip().lower() in set(Effort):
+        return Effort(value.strip().lower())
+    raise ValueError(f"unrecognized effort_sent value: {value!r}")
+
+
 def read_effort_sent(usage_metadata: Mapping[str, object]) -> Effort | None:
     """The effort ``note_effort_sent`` recorded; ``None`` when none was sent."""
-    value = usage_metadata.get(EFFORT_SENT_KEY)
-    return value if isinstance(value, Effort) else None
+    return _parse_effort(usage_metadata.get(EFFORT_SENT_KEY))
+
+
+def stamp_effort_sent(metadata: dict[str, object], effort: Effort | None) -> None:
+    """Record the effort an action sent on its result metadata (slice 420 D5).
+
+    "Sent" means the effort the action attempted to send, known once its model is
+    resolved: a call that failed before any request (a refused model switch) still carries
+    the effort it would have sent, so the failure counts against the config that tried. A
+    result built before that point carries no stamp.
+
+    Stored as the value string so it survives the run state's JSON round trip.
+    """
+    metadata[EFFORT_SENT_KEY] = None if effort is None else effort.value
+
+
+def action_effort_sent(metadata: Mapping[str, object], usage: UsageRecord | None) -> Effort | None:
+    """The effort an action sent, read from stored action state (slice 420 D5).
+
+    The stamp wins. Without one (a record from before this slice) ``usage.effort`` is the
+    value: under slice 175 D7 it already meant "sent", never an alias value.
+    """
+    if EFFORT_SENT_KEY in metadata:
+        return _parse_effort(metadata[EFFORT_SENT_KEY])
+    return None if usage is None else _parse_effort(usage.effort)
 
 
 class UsageCapture:
@@ -74,7 +121,7 @@ class UsageCapture:
 
     def __init__(self, warned: set[str]) -> None:
         self._warned = warned
-        self._effort_gap_logged = False
+        self._effort_mismatches: set[tuple[str | None, Effort | None, Effort | None]] = set()
 
     @property
     def warned(self) -> set[str]:
@@ -178,14 +225,36 @@ class UsageCapture:
             provider_cost=telemetry.cost_usd,
         )
 
-    def effort_for_session(self, resolved: ResolvedModel | None) -> None:
-        """The effort the SDK session path sends: none (D7, #216); log the gap once."""
-        if resolved is not None and resolved.effort is not None and not self._effort_gap_logged:
-            self._effort_gap_logged = True
-            _logger.debug(
-                "SDK session path does not apply alias effort %s; records show effort not sent (#216)",
-                resolved.effort.value,
-            )
+    def effort_for_session(
+        self, resolved: ResolvedModel | None, session_effort: Effort | None
+    ) -> Effort | None:
+        """The effort the SDK session path sends: the session's own (#216).
+
+        The live client cannot change effort, so a step whose alias asks for a
+        different one still runs at ``session_effort``. Each alias that mismatches is
+        logged once at WARNING.
+        """
+        if resolved is not None:
+            self.note_session_mismatch(resolved.alias, resolved.effort, session_effort)
+        return session_effort
+
+    def note_session_mismatch(
+        self, alias: str | None, alias_effort: Effort | None, session_effort: Effort | None
+    ) -> None:
+        """Log once at WARNING that ``alias`` asked for an effort the session cannot apply."""
+        if alias_effort == session_effort:
+            return
+        mismatch = (alias, alias_effort, session_effort)
+        if mismatch in self._effort_mismatches:
+            return
+        self._effort_mismatches.add(mismatch)
+        _logger.warning(
+            "alias %s asks for effort %s but the SDK session runs at %s; "
+            "effort is fixed when the session opens (#216)",
+            alias,
+            alias_effort.value if alias_effort else "default",
+            session_effort.value if session_effort else "default",
+        )
 
     def _build(
         self,

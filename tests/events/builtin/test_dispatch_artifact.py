@@ -3,6 +3,7 @@ architecture document must have been written this run."""
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from datetime import UTC, datetime, timedelta
@@ -22,7 +23,13 @@ from squadron.events.dispatcher import (  # pyright: ignore[reportPrivateUsage]
 )
 from squadron.events.manifest import Binding
 from squadron.integrations.context_forge import ContextForgeError
-from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY, FAILURE_KIND_KEY, FailureKind
+from squadron.pipeline.failure_kind import (
+    AGENT_QUESTION_KEY,
+    AGENT_REPLY_KEY,
+    AGENT_TEXT_KEY,
+    FAILURE_KIND_KEY,
+    FailureKind,
+)
 from squadron.pipeline.models import ActionResult
 from squadron.pipeline.steps.phase import ArtifactKind
 
@@ -30,7 +37,7 @@ _ARCH = Path("project-documents/user/architecture/100-arch.tally-core.md")
 
 
 def _check(cwd: Path, started: datetime) -> str | None:
-    return _dispatch_artifact_post_condition_error(
+    failure = _dispatch_artifact_post_condition_error(
         kind=ArtifactKind.DESIGN,
         slice_param=None,
         plan_param="100",
@@ -39,12 +46,13 @@ def _check(cwd: Path, started: datetime) -> str | None:
         run_started_at=started,
         run_state_error=None,
     )
+    return None if failure is None else failure.message
 
 
 def _write_arch(cwd: Path, mtime: datetime) -> None:
     path = cwd / _ARCH
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("# Architecture\n")
+    path.write_text("---\ndocType: architecture\n---\n\n# Architecture\n")
     os.utime(path, (mtime.timestamp(), mtime.timestamp()))
 
 
@@ -117,7 +125,7 @@ async def test_cf_error_is_a_failed_outcome_with_the_cf_text_and_no_traceback(
     assert all(r.exc_info is None for r in errors)
 
 
-# --- an agent that ends on a question has not failed; it is waiting (#249) ---
+# --- no artifact plus some text is an agent waiting for an answer (#249, #406) ---
 
 _QUESTION_BINDING = Binding(
     event=EventType.POST_ACTION,
@@ -127,32 +135,156 @@ _QUESTION_BINDING = Binding(
 )
 
 
+def _no_artifact_context(response: str, monkeypatch: pytest.MonkeyPatch) -> PostActionContext:
+    """A design dispatch whose expected file was never written."""
+    monkeypatch.setattr(
+        "squadron.events.builtin.dispatch_artifact.dispatch_artifact_paths",
+        lambda *_args: ["never-written.md"],
+    )
+    return dataclasses.replace(_cf_failing_context(response), cf_client=MagicMock())
+
+
 @pytest.mark.parametrize(
     "response",
     [
         "Two options.\n\nWhich option do you want?",
-        "Which option do you want?  \n",
-        "Should I proceed with **the assumed schema?**",
-        # Asks, lists options, then recommends one (#266).
-        "Which of these do you want?\n1. **Revise.**\n2. **Regenerate.**\n\nI'd go with option 1.",
+        # The #406 run: the question is followed by another sentence on the same line.
+        "Which do you want? Once you decide, I'll record it in D5 and write the task file.",
+        # Punctuation decides nothing: a statement with no artifact waits on a person too.
+        "I wrote nothing. Why? Unknown.",
+        "The design has a gap in D5, so I stopped.",
     ],
 )
-async def test_no_artifact_and_a_final_question_is_an_agent_question(response: str) -> None:
-    outcome = await _run_binding(_QUESTION_BINDING, _cf_failing_context(response), 5)
+async def test_no_artifact_and_some_agent_text_is_an_agent_question(
+    response: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcome = await _run_binding(_QUESTION_BINDING, _no_artifact_context(response, monkeypatch), 5)
 
     assert outcome.result is not None
     assert outcome.result.success is False
     assert outcome.result.metadata[FAILURE_KIND_KEY] == FailureKind.AGENT_QUESTION.value
     assert outcome.result.metadata[AGENT_QUESTION_KEY] == " ".join(response.split())
+    assert outcome.result.metadata[AGENT_REPLY_KEY] == response
 
 
-@pytest.mark.parametrize(
-    "response",
-    ["I wrote nothing. Why? Unknown.", "done", ""],
-)
-async def test_no_artifact_without_a_final_question_stays_artifact_missing(response: str) -> None:
+async def test_a_long_agent_question_keeps_the_whole_reply_beside_its_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """amoeba#49: the 400-character tail can cut off the options the question asks about."""
+    response = "Option A: " + "a" * 600 + "\nOption B: " + "b" * 600 + "\nWhich one?"
+
+    outcome = await _run_binding(_QUESTION_BINDING, _no_artifact_context(response, monkeypatch), 5)
+
+    assert outcome.result is not None
+    assert "Option A" not in str(outcome.result.metadata[AGENT_QUESTION_KEY])
+    assert outcome.result.metadata[AGENT_REPLY_KEY] == response
+
+
+@pytest.mark.parametrize("response", ["", "  \n"])
+async def test_no_artifact_and_no_agent_text_is_artifact_missing(
+    response: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcome = await _run_binding(_QUESTION_BINDING, _no_artifact_context(response, monkeypatch), 5)
+
+    assert outcome.result is not None
+    assert outcome.result.metadata[FAILURE_KIND_KEY] == FailureKind.ARTIFACT_MISSING.value
+    assert AGENT_QUESTION_KEY not in outcome.result.metadata
+
+
+async def test_a_cf_error_fails_whatever_the_agent_said() -> None:
+    """The check itself could not run: that is an error, not an agent waiting (#406)."""
+    response = "Which option do you want?"
+
     outcome = await _run_binding(_QUESTION_BINDING, _cf_failing_context(response), 5)
 
     assert outcome.result is not None
     assert outcome.result.metadata[FAILURE_KIND_KEY] == FailureKind.ARTIFACT_MISSING.value
     assert AGENT_QUESTION_KEY not in outcome.result.metadata
+    assert outcome.result.metadata[AGENT_TEXT_KEY] == response
+
+
+# --- a step with no artifact is not judged by its text; its task file decides (#406) ---
+
+
+@pytest.mark.parametrize("step_type", ["implement", "dispatch"])
+async def test_a_step_without_an_artifact_that_ends_on_a_question_succeeds(step_type: str) -> None:
+    context = PostActionContext(
+        event=EventType.POST_ACTION,
+        cwd=".",
+        params={"slice": "127"},
+        action_type="dispatch",
+        result=ActionResult(
+            success=True,
+            action_type="dispatch",
+            outputs={"response": "All tasks done. Want me to open the PR?"},
+        ),
+        run_id="run-1",
+        run_started_at=None,
+        run_state_error=None,
+        step_name=step_type,
+        step_type=step_type,
+        expected_artifact_kind=None,
+        iteration=0,
+        cf_client=MagicMock(),
+    )
+
+    outcome = await _run_binding(_QUESTION_BINDING, context, 5)
+
+    assert outcome.result is not None
+    assert outcome.result.success is True
+
+
+# --- an artifact written with frontmatter that no longer parses fails the dispatch (#385) ---
+
+_VALID_ARCH = "---\ndocType: architecture\nstatus: in_progress\n---\n\n# Architecture\n"
+# What a revise round left behind in amoeba's 261 task file: the closing fence dropped.
+_UNCLOSED_ARCH = "---\ndocType: architecture\nrevision_number: 1\n\n# Architecture\n"
+
+
+def _plan_context(cwd: Path) -> PostActionContext:
+    return PostActionContext(
+        event=EventType.POST_ACTION,
+        cwd=str(cwd),
+        params={"plan": "100"},
+        action_type="dispatch",
+        result=ActionResult(success=True, action_type="dispatch", outputs={"response": "Revised."}),
+        run_id="run-1",
+        run_started_at=datetime.now(tz=UTC) - timedelta(minutes=1),
+        run_state_error=None,
+        step_name="design",
+        step_type="design",
+        expected_artifact_kind=ArtifactKind.DESIGN,
+        iteration=1,
+        cf_client=MagicMock(),
+    )
+
+
+def _write_arch_text(cwd: Path, text: str) -> None:
+    path = cwd / _ARCH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+async def test_an_artifact_whose_frontmatter_is_not_closed_fails_the_dispatch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_arch_text(tmp_path, _UNCLOSED_ARCH)
+
+    with caplog.at_level(logging.WARNING):
+        outcome = await _run_binding(_QUESTION_BINDING, _plan_context(tmp_path), 5)
+
+    assert outcome.result is not None
+    assert outcome.result.success is False
+    assert outcome.result.metadata[FAILURE_KIND_KEY] == FailureKind.ARTIFACT_INVALID.value
+    assert str(_ARCH) in (outcome.result.error or "")
+    assert "frontmatter" in (outcome.result.error or "")
+    assert any("dispatch post-condition" in r.getMessage() for r in caplog.records)
+
+
+async def test_an_artifact_with_readable_frontmatter_passes(tmp_path: Path) -> None:
+    _write_arch_text(tmp_path, _VALID_ARCH)
+
+    outcome = await _run_binding(_QUESTION_BINDING, _plan_context(tmp_path), 5)
+
+    assert outcome.result is not None
+    assert outcome.result.success is True

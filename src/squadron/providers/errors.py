@@ -70,6 +70,23 @@ class ProviderAPIError(ProviderError):
         self.status_code = status_code
 
 
+class BudgetExhaustedError(ProviderAPIError):
+    """The provider stopped a call at the dollar budget the run gave it (slice 424 D9).
+
+    Distinct from a generic API error so the dispatch can stamp ``failure_kind:
+    cost_cap`` and the run ends failed at the cap, not as a provider fault.
+    """
+
+
+class ContextCeilingError(ProviderError):
+    """A step's session could not be rotated to stay under the context ceiling (slice 951 D8).
+
+    Distinct from a generic provider error so the dispatch can stamp ``failure_kind:
+    context_ceiling``. It lives here, not beside the gauge, so ``failure_kind`` does not
+    import the gauge module.
+    """
+
+
 class ProviderRateLimitError(ProviderError):
     """The provider rate-limited the request and retries were exhausted.
 

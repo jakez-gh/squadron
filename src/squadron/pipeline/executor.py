@@ -22,10 +22,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from squadron.core.models import Effort
 from squadron.events import EventType
 from squadron.events.contexts import PostActionContext
 from squadron.events.dispatcher import OutcomeErrorKind, run_event
 from squadron.integrations.context_forge import ContextForgeError, ContextForgeNotAvailable
+from squadron.models.aliases import model_effort
 from squadron.pipeline.actions import ActionType
 from squadron.pipeline.actions.protocol import RunPreflight
 from squadron.pipeline.batch_report import (
@@ -46,15 +48,24 @@ from squadron.pipeline.commit_plan import SUBJECT_PARAM, UnmappedTemplateError
 from squadron.pipeline.control_params import (
     ACCEPT_DECISION,
     OVERRIDE_INSTRUCTIONS,
+    PARENT_CONFLICT_RULING,
     RESUMED_FROM_HANDOFF,
+    RUN_FIRST_HEAD,
+    RUN_MAX_COST,
+    RUN_START_HEAD,
 )
 from squadron.pipeline.failure_kind import (
     AGENT_QUESTION_KEY,
+    AGENT_REPLY_KEY,
+    AGENT_TEXT_KEY,
     FAILURE_KIND_KEY,
     FailureKind,
     pauses_run,
 )
-from squadron.pipeline.git_ops import GitEnvironmentError
+from squadron.pipeline.git_ops import ConfigReader, GitEnvironmentError
+from squadron.pipeline.head_stamp import execute_stamped, read_head
+from squadron.pipeline.loop_accept import record_decision_accept
+from squadron.pipeline.loop_collapse import collapse_completed_loop
 from squadron.pipeline.loop_commit import CommitScopeUnknownError, round_commit_params
 from squadron.pipeline.loop_config import (
     ExhaustBehavior,
@@ -64,14 +75,20 @@ from squadron.pipeline.loop_config import (
     last_with_verdict,
     parse_loop_config,
 )
+from squadron.pipeline.loop_ledger import LoopCommitLedger, claim_actions, start_ledger
+from squadron.pipeline.loop_resolve import ResolveError, final_review, has_notes, resolve_step
 from squadron.pipeline.models import (
     ActionContext,
     ActionResult,
     PipelineDefinition,
     StepConfig,
+    local_output_key,
     prior_output_key,
 )
-from squadron.pipeline.run_spend import RunSpend, read_cost_cap
+from squadron.pipeline.parent_conflict import ParentConflictPause, check_parent_conflict
+from squadron.pipeline.resolver import POOL_PREFIX
+from squadron.pipeline.run_services import RunServices, capture_of, sink_of
+from squadron.pipeline.run_spend import RunSpend, read_cost_cap, remaining_budget
 from squadron.pipeline.sources import (
     FLAG_KIND_KEY,
     FLAG_REASON_KEY,
@@ -81,7 +98,7 @@ from squadron.pipeline.sources import (
 from squadron.pipeline.steps import StepTypeName
 from squadron.pipeline.steps.collection import ItemFailurePolicy
 from squadron.pipeline.steps.dispatch import step_artifact_kind
-from squadron.pipeline.steps.utils import unpack_inner_steps
+from squadron.pipeline.steps.utils import any_step_needs_context_forge, unpack_inner_steps
 from squadron.pipeline.summary_render import gather_cf_params
 from squadron.pipeline.usage_capture import UsageCapture
 from squadron.providers.base import (
@@ -90,6 +107,8 @@ from squadron.providers.base import (
     TOOLS_GIVEN_KEY,
     USAGE_KEY,
 )
+from squadron.providers.errors import BudgetExhaustedError
+from squadron.recipes.recipe_record import RecipeRecordSink, metrology_recipe_sink
 
 if TYPE_CHECKING:
     from squadron.integrations.context_forge import ContextForgeClient
@@ -241,6 +260,11 @@ class StepResult:
     # sees every round (#170), and persisted per round (slice 176 D3); conditions and
     # failure reporting keep reading the final round.
     prior_rounds: list[list[ActionResult]] = field(default_factory=lambda: [])
+    # The commits a planning loop made, so a pause carries them across a resume and
+    # completion can collapse them into one (slice 202); None for any other step.
+    loop_commits: LoopCommitLedger | None = None
+    # Set when a loop paused because its review contradicts a parent file (slice 438).
+    parent_conflict: ParentConflictPause | None = None
 
 
 @dataclass
@@ -266,6 +290,7 @@ def _preflight(
     definition: PipelineDefinition,
     params: dict[str, object],
     cwd: str,
+    cf_client: ConfigReader,
     get_step_type_fn: Any,
     get_action_fn: Any,
 ) -> None:
@@ -279,7 +304,7 @@ def _preflight(
         for action_type, action_params in get_step_type_fn(step.step_type).expand(resolved):
             action = get_action_fn(action_type)
             if isinstance(action, RunPreflight):
-                action.preflight(action_params, cwd)
+                action.preflight(action_params, cwd, cf_client)
 
 
 def resolve_placeholders(
@@ -465,6 +490,7 @@ async def execute_pipeline(
     observer: RunObserver | None = None,
     runs_dir: Path | None = None,
     item_rerun: ItemRerun | None = None,
+    recipe_sink: RecipeRecordSink | None = None,
     _action_registry: dict[str, object] | None = None,
 ) -> PipelineResult:
     """Execute *definition* with the given *params*.
@@ -522,8 +548,8 @@ async def execute_pipeline(
     import squadron.pipeline.actions.compact as _a_compact  # noqa: F401
     import squadron.pipeline.actions.devlog as _a_devlog  # noqa: F401
     import squadron.pipeline.actions.dispatch as _a_dispatch  # noqa: F401
+    import squadron.pipeline.actions.fix_context as _a_fix_context  # noqa: F401
     import squadron.pipeline.actions.review as _a_review  # noqa: F401
-    import squadron.pipeline.actions.squash as _a_squash  # noqa: F401
     import squadron.pipeline.actions.summary as _a_summary  # noqa: F401
     import squadron.pipeline.intelligence.fan_in.reducers as _fan_in_reducers  # noqa: F401
 
@@ -535,8 +561,8 @@ async def execute_pipeline(
         _a_compact,
         _a_devlog,
         _a_dispatch,
+        _a_fix_context,
         _a_review,
-        _a_squash,
         _a_summary,
         _fan_in_reducers,
     )
@@ -566,8 +592,11 @@ async def execute_pipeline(
             merged_params[key] = val
 
     # Inject _project (project name from CF) so emit destinations can key
-    # summary files by project. Only set if not already provided by the caller.
-    if "_project" not in merged_params:
+    # summary files by project. Only set if not already provided by the caller, and
+    # only when a step uses Context Forge: this start-up read makes no cf call for a
+    # cf-free pipeline (#288), and the readers of _project already treat an absent one as
+    # "unknown". (The fix pipeline reads cf later, and only under ``commit-to: target``.)
+    if "_project" not in merged_params and any_step_needs_context_forge(definition.steps):
         cf_params = gather_cf_params(effective_cwd)
         merged_params["_project"] = cf_params.get("project") or "unknown"
 
@@ -580,8 +609,19 @@ async def execute_pipeline(
                 f"'{definition.name}'. Steps: {step_names}"
             )
 
+    # A guarded commit step refuses to commit if HEAD moved during this invocation (#292).
+    if (start_head := read_head(effective_cwd)) is not None:
+        merged_params[RUN_START_HEAD] = start_head
+        # Unlike the start head, the first head is kept: a resume's params carry the fresh
+        # run's value (slice 429 D4).
+        merged_params.setdefault(RUN_FIRST_HEAD, start_head)
+
     # A mistyped cap fails the run here, before any step spends (slice 947 D3).
-    cost_cap = read_cost_cap(effective_cwd)
+    cost_cap = read_cost_cap(
+        effective_cwd,
+        run_override=merged_params.get(RUN_MAX_COST),
+        pipeline_cap=definition.max_cost_usd,
+    )
     get_action_fn = _action_registry.__getitem__ if _action_registry else get_action
     # Actions refuse a fresh run here, not mid-run (#256). A resume skips this: the
     # run's own uncommitted work may be what a check would refuse.
@@ -589,7 +629,7 @@ async def execute_pipeline(
         # A test registry may hold only the actions its run reaches; an action it
         # lacks has no preflight to run.
         find_action = _action_registry.get if _action_registry else get_action
-        _preflight(definition, merged_params, effective_cwd, get_step_type, find_action)
+        _preflight(definition, merged_params, effective_cwd, cf_client, get_step_type, find_action)
 
     step_results: list[StepResult] = []
     # prior_outputs accumulates across all steps
@@ -614,14 +654,22 @@ async def execute_pipeline(
     resumed_handoff = start_from is not None and _paused_unfinished(
         runs_dir, effective_run_id, start_from
     )
+    # Resuming a parent-conflict pause marks the resumed round as answered, even with no
+    # ruling given (slice 438 D5). The loop pops the param when its rounds end.
+    if start_from is not None and _paused_on_parent_conflict(runs_dir, effective_run_id, start_from):
+        merged_params.setdefault(PARENT_CONFLICT_RULING, "")
     # On resume, ``--decision accept`` reaches only the restarted step (#246), so a
     # later loop in the same run still has to pass on its own.
     resume_accept = start_from is not None and merged_params.pop(ACCEPT_DECISION, None) is True
 
-    # One per run: its pricing-warning set makes each WARNING once per alias (slice 175).
-    usage_capture = UsageCapture(set())
-    # One per invocation, shared by every step including fan_out branches (D4, D6).
-    spend = RunSpend(cost_cap)
+    services = RunServices(
+        # One per run: its pricing-warning set makes each WARNING once per alias (slice 175).
+        usage_capture=UsageCapture(set()),
+        # Shared by every step including fan_out branches (slice 947 D4, D6).
+        spend=RunSpend(cost_cap),
+        # Where recipe reviews write their records (434 D8); the store opens on first write.
+        recipe_sink=recipe_sink if recipe_sink is not None else metrology_recipe_sink(effective_cwd),
+    )
 
     # Resume: seed the session with the most recent applicable compact summary.
     # A connected session is rotated now; a lazy one gets the seed at connect.
@@ -649,9 +697,21 @@ async def execute_pipeline(
         # Mid-run lazy session hook: connect just before the first step that
         # statically requires an SDK session, when none has been connected yet.
         if sdk_session is None and pool_policy == PoolClassificationPolicy.LAZY:
-            if _step_needs_sdk(step, resolver, merged_params):
+            sdk_candidate = _step_sdk_candidate(step, resolver, merged_params)
+            if sdk_candidate is not None:
                 try:
-                    sdk_session = await _connect_lazy_session(run_id=effective_run_id, seed=resume_seed)
+                    budget = remaining_budget(cost_cap, services.spend.known_usd)
+                except BudgetExhaustedError as exc:
+                    return _budget_exhausted_result(
+                        definition, step, step_results, observer, effective_run_id, exc
+                    )
+                try:
+                    sdk_session = await _connect_lazy_session(
+                        run_id=effective_run_id,
+                        seed=resume_seed,
+                        effort=model_effort(sdk_candidate),
+                        max_budget_usd=budget,
+                    )
                     resume_seed = None  # a later connect must never re-seed
                 except Exception as exc:
                     _logger.error(
@@ -682,8 +742,7 @@ async def execute_pipeline(
             resolver=resolver,
             cf_client=cf_client,
             sdk_session=sdk_session,
-            usage_capture=usage_capture,
-            spend=spend,
+            services=services,
             get_step_type_fn=get_step_type,
             get_action_fn=get_action_fn,
             runs_dir=runs_dir,
@@ -749,17 +808,52 @@ async def execute_pipeline(
     )
 
 
-def _step_needs_sdk(
+def _budget_exhausted_result(
+    definition: PipelineDefinition,
+    step: StepConfig,
+    step_results: list[StepResult],
+    observer: RunObserver | None,
+    run_id: str,
+    exc: BudgetExhaustedError,
+) -> PipelineResult:
+    """The failed run for a step whose session cannot open: no budget is left (slice 424 D9)."""
+    _logger.error("executor: step %s not started: %s", step.name, exc)
+    failed = ActionResult(
+        success=False,
+        action_type=step.step_type,
+        outputs={},
+        error=str(exc),
+        metadata={FAILURE_KIND_KEY: FailureKind.COST_CAP.value},
+    )
+    step_result = StepResult(
+        step_name=step.name,
+        step_type=step.step_type,
+        status=ExecutionStatus.FAILED,
+        action_results=[failed],
+        error=str(exc),
+    )
+    step_results.append(step_result)
+    if observer is not None:
+        observer.step_completed(step_result)
+    return PipelineResult(
+        pipeline_name=definition.name,
+        status=ExecutionStatus.FAILED,
+        step_results=step_results,
+        run_id=run_id,
+    )
+
+
+def _step_sdk_candidate(
     step: Any,
     resolver: Any,
     params: dict[str, object],
-) -> bool:
-    """Return True iff *step* statically resolves to an SDK profile.
+) -> str | None:
+    """The model name *step* statically resolves to when that is an SDK profile, else None.
 
     Used by the mid-run lazy session hook to decide whether to connect a
-    persistent session before a given step.
+    persistent session before a given step, and with what effort.
 
-    Returns False for:
+    Returns None for:
     - Step types that do not use a persistent session (e.g. review, checkpoint).
     - Steps whose resolved candidate is a pool reference (cannot confirm statically).
     - Any cascade level that resolves to a non-SDK profile.
@@ -770,7 +864,7 @@ def _step_needs_sdk(
     from squadron.providers.profiles import is_sdk_profile
 
     if step.step_type not in PERSISTENT_SESSION_STEP_TYPES:
-        return False
+        return None
 
     action_model = str(params["model"]) if "model" in params else None
     step_model = str(params.get("step_model", "")) or None
@@ -783,10 +877,10 @@ def _step_needs_sdk(
     )
     candidate = next((c for c in candidates if c is not None), None)
     if candidate is None or candidate.startswith("pool:"):
-        return False
+        return None
 
     _, profile = resolve_model_alias(candidate)
-    return is_sdk_profile(profile)
+    return candidate if is_sdk_profile(profile) else None
 
 
 def _load_resume_seed(
@@ -833,25 +927,33 @@ def _seed_resume_outputs(
     steps skipped by the resume would otherwise leave it empty. A loop resumed above
     round 1 also restores its own earlier rounds. At round 1 it does not: those results
     belong to the attempt being redone, and a stale verdict could satisfy ``skip_if_met``.
+    A parent-conflict pause restores them at any round: the resumed round revises from the
+    review that paused (slice 438 D5).
     """
     from squadron.pipeline.state import StateManager, restored_action_results
 
     names = [step.name for step in definition.steps]
     start_idx = names.index(start_from)
     wanted = set(names[:start_idx])
-    if start_from_iteration > 1 and definition.steps[start_idx].step_type == StepTypeName.LOOP:
-        wanted.add(start_from)
     try:
-        completed = StateManager(runs_dir=runs_dir).load(run_id).completed_steps
+        state = StateManager(runs_dir=runs_dir).load(run_id)
     except FileNotFoundError:
         _logger.warning("resume: no state file for run %s; earlier results are not restored", run_id)
         return
-    for step_state in completed:
+    resumed_above_round_1 = (
+        start_from_iteration > 1 and definition.steps[start_idx].step_type == StepTypeName.LOOP
+    )
+    if resumed_above_round_1 or state.paused_on_parent_conflict(start_from):
+        wanted.add(start_from)
+    for step_state in state.completed_steps:
         if step_state.step_name not in wanted:
             continue
         restored = restored_action_results(step_state)
         for idx, action_result in restored:
             key = prior_output_key(step_state.step_name, action_result.action_type, idx)
+            # A step paused twice has two records with the same keys. Re-inserting keeps
+            # the later record's results last, where "the latest review" is looked up.
+            prior_outputs.pop(key, None)
             prior_outputs[key] = action_result
         verdict_result = last_with_verdict([action_result for _, action_result in restored])
         if verdict_result is not None:
@@ -883,17 +985,40 @@ def _paused_unfinished(runs_dir: Path | None, run_id: str, step_name: str) -> bo
     )
 
 
+def _paused_on_parent_conflict(runs_dir: Path | None, run_id: str, step_name: str) -> bool:
+    """Whether *step_name* waits for an answer to a parent-conflict pause (slice 438 D5).
+
+    Separate from :func:`_paused_unfinished`: that one also marks the resume as a
+    hand-off, which this is not.
+    """
+    from squadron.pipeline.state import StateManager
+
+    try:
+        state = StateManager(runs_dir=runs_dir).load(run_id)
+    except FileNotFoundError:
+        # As in `_paused_unfinished`: nothing recorded, so the step resumes as it always has.
+        return False
+    return state.paused_on_parent_conflict(step_name)
+
+
 def _action_metadata(action: dict[str, object]) -> dict[str, object]:
     metadata = action.get("metadata")
     return metadata if isinstance(metadata, dict) else {}  # type: ignore[return-value]
 
 
-async def _connect_lazy_session(*, run_id: str, seed: str | None = None) -> SDKExecutionSession:
+async def _connect_lazy_session(
+    *,
+    run_id: str,
+    seed: str | None = None,
+    effort: Effort | None = None,
+    max_budget_usd: float | None = None,
+) -> SDKExecutionSession:
     """Construct and connect a new SDKExecutionSession for mid-run lazy auth.
 
     Called by execute_pipeline the first time a statically-confirmed SDK step
     is about to run and no session has been connected yet. ``seed`` is a
-    resume summary that no connected session was there to receive.
+    resume summary that no connected session was there to receive. ``effort`` is
+    that first step's alias effort, fixed for the session (#216).
 
     On connection failure, logs at ERROR and re-raises — the caller handles
     state persistence and user-facing error messaging.
@@ -901,7 +1026,7 @@ async def _connect_lazy_session(*, run_id: str, seed: str | None = None) -> SDKE
     from squadron.pipeline.sdk_session import open_pipeline_session
 
     try:
-        return await open_pipeline_session(seed=seed)
+        return await open_pipeline_session(seed=seed, effort=effort, max_budget_usd=max_budget_usd)
     except Exception:
         _logger.exception(
             "executor: lazy session connect failed for run %s",
@@ -924,8 +1049,7 @@ async def _execute_step(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     runs_dir: Path | None,
@@ -956,8 +1080,7 @@ async def _execute_step(
         "resolver": resolver,
         "cf_client": cf_client,
         "sdk_session": sdk_session,
-        "usage_capture": usage_capture,
-        "spend": spend,
+        "services": services,
         "get_step_type_fn": get_step_type_fn,
         "get_action_fn": get_action_fn,
         "runs_dir": runs_dir,
@@ -1018,8 +1141,7 @@ async def _execute_step_once(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None = None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     iteration: int = 0,
@@ -1090,7 +1212,8 @@ async def _execute_step_once(
             cf_client=cf_client,
             cwd=cwd,
             sdk_session=sdk_session,
-            usage_capture=usage_capture,
+            usage_capture=capture_of(services),
+            recipe_sink=sink_of(services),
             step_outputs=step_outputs if step_outputs is not None else {},
             iteration=iteration,
             prior_iteration_step_outputs=(
@@ -1099,7 +1222,7 @@ async def _execute_step_once(
         )
 
         action_impl = get_action_fn(action_type)
-        result: ActionResult = await action_impl.execute(ctx)
+        result: ActionResult = await execute_stamped(action_impl, ctx, action_type)
         action_results.append(result)
 
         _log_action_result(action_type, result)
@@ -1129,7 +1252,7 @@ async def _execute_step_once(
                 result.error = outcome.result.error
                 # An event can hand the run to a person (slice 947 D7), as an action can.
                 result.awaits_human = outcome.result.awaits_human
-                for key in (FAILURE_KIND_KEY, AGENT_QUESTION_KEY):
+                for key in (FAILURE_KIND_KEY, AGENT_QUESTION_KEY, AGENT_REPLY_KEY, AGENT_TEXT_KEY):
                     if (value := outcome.result.metadata.get(key)) is not None:
                         result.metadata[key] = value
                 break
@@ -1140,16 +1263,15 @@ async def _execute_step_once(
 
         # Cost cap (slice 947 D4/D5): count this action's spend, then fail the run at the
         # action that crossed the cap. An action already failing keeps its own error.
-        if spend is not None:
-            spend.add(result.metadata.get(USAGE_KEY), step_name=step.name)
-            if result.success and (cap_error := spend.cap_error()) is not None:
+        if services is not None:
+            services.spend.add(result.metadata.get(USAGE_KEY), step_name=step.name)
+            if result.success and (cap_error := services.spend.cap_error()) is not None:
                 result.success = False
                 result.error = cap_error
                 result.metadata[FAILURE_KIND_KEY] = FailureKind.COST_CAP.value
 
         # Update step_prior for next action in same step
-        key = f"{action_type}-{action_index}"
-        step_prior[key] = result
+        step_prior[local_output_key(action_type, action_index)] = result
 
         # Checkpoint pause
         if result.outputs.get("checkpoint") == "paused":
@@ -1304,6 +1426,32 @@ def _loop_exhaust_result(
     )
 
 
+def _parent_conflict_result(
+    *,
+    step: Any,
+    pause: ParentConflictPause,
+    iteration: int,
+    action_results: list[ActionResult],
+    prior_rounds: list[list[ActionResult]],
+    exhausted: bool = False,
+) -> StepResult:
+    """The PAUSED result of a loop whose review contradicts a parent file (slice 438 D4)."""
+    when = "exhausted at" if exhausted else "paused before"
+    error = f"loop {step.name} {when} round {iteration}: parent conflict with " + ", ".join(pause.files)
+    _logger.warning("%s", error)
+    return StepResult(
+        step_name=step.name,
+        step_type=step.step_type,
+        status=ExecutionStatus.PAUSED,
+        action_results=action_results,
+        prior_rounds=prior_rounds,
+        iteration=iteration,
+        error=error,
+        exhausted=exhausted,
+        parent_conflict=pause,
+    )
+
+
 def _warn_loop_abandoned_on_pause(
     *, pipeline_name: str, step_name: str, iteration: int, loop_max: int
 ) -> None:
@@ -1385,8 +1533,7 @@ async def _execute_loop_step(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None = None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     runs_dir: Path | None = None,
@@ -1418,6 +1565,8 @@ async def _execute_loop_step(
     if accepted := _loop_accept_decision_result(
         step=step, merged_params=merged_params, start=start_iteration
     ):
+        # The accept goes on the review file, where Context Forge gates on it (#404).
+        await asyncio.to_thread(record_decision_accept, prior_outputs, cwd)
         return accepted
     if skipped := _loop_skip_result(
         step=step, loop_config=loop_config, prior_outputs=prior_outputs, start=start_iteration
@@ -1443,8 +1592,7 @@ async def _execute_loop_step(
             resolver=resolver,
             cf_client=cf_client,
             sdk_session=sdk_session,
-            usage_capture=usage_capture,
-            spend=spend,
+            services=services,
             get_step_type_fn=get_step_type_fn,
             get_action_fn=get_action_fn,
             iteration=iteration,
@@ -1529,8 +1677,7 @@ async def _execute_loop_body(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None = None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     runs_dir: Path | None = None,
@@ -1539,9 +1686,307 @@ async def _execute_loop_body(
 ) -> StepResult:
     """Execute a ``loop:`` step type with a multi-step body.
 
+    A planning loop that commits each round keeps a ledger of its commits (slice 202):
+    opened or carried here, attached to every result so a pause persists it, and
+    collapsed into one commit when the loop completes. The collapse never changes
+    the loop's status.
+    """
+    loop_config = parse_loop_config(resolved_config)
+    commit_params = _loop_commit_params(loop_config, resolved_config, merged_params, start_iteration)
+    ledger: LoopCommitLedger | None = None
+    if commit_params is not None:
+        ledger = await asyncio.to_thread(
+            start_ledger,
+            commit_params=commit_params,
+            prior_outputs=prior_outputs,
+            cwd=cwd,
+            resumed=start_iteration > 1 or merged_params.get(ACCEPT_DECISION) is True,
+            run_id=run_id,
+            step_name=step.name,
+            runs_dir=runs_dir,
+        )
+    result = await _run_loop_rounds(
+        step=step,
+        resolved_config=resolved_config,
+        step_index=step_index,
+        merged_params=merged_params,
+        prior_outputs=prior_outputs,
+        step_outputs=step_outputs,
+        pipeline_name=pipeline_name,
+        run_id=run_id,
+        cwd=cwd,
+        resolver=resolver,
+        cf_client=cf_client,
+        sdk_session=sdk_session,
+        services=services,
+        get_step_type_fn=get_step_type_fn,
+        get_action_fn=get_action_fn,
+        runs_dir=runs_dir,
+        start_iteration=start_iteration,
+        observer=observer,
+        ledger=ledger,
+    )
+    # A ruling covers this loop's rounds only: not the resolve dispatch, not later steps.
+    merged_params.pop(PARENT_CONFLICT_RULING, None)
+    if commit_params is not None and result.accepted and result.iteration == 0:
+        result = await _commit_decision_accept(
+            result=result,
+            ledger=ledger,
+            failure_status=_loop_failure_status(loop_config),
+            step=step,
+            cwd=cwd,
+            commit_params=commit_params,
+            step_index=step_index,
+            prior_outputs=prior_outputs,
+            pipeline_name=pipeline_name,
+            run_id=run_id,
+            resolver=resolver,
+            cf_client=cf_client,
+            sdk_session=sdk_session,
+            services=services,
+            get_action_fn=get_action_fn,
+        )
+    if (
+        loop_config.resolve is not None
+        and commit_params is not None
+        and result.status == ExecutionStatus.COMPLETED
+    ):
+        result = await _resolve_final_notes(
+            result=result,
+            resolve_config=loop_config.resolve,
+            commit_params=commit_params,
+            ledger=ledger,
+            step=step,
+            step_index=step_index,
+            merged_params=merged_params,
+            prior_outputs=prior_outputs,
+            pipeline_name=pipeline_name,
+            run_id=run_id,
+            cwd=cwd,
+            resolver=resolver,
+            cf_client=cf_client,
+            sdk_session=sdk_session,
+            services=services,
+            get_step_type_fn=get_step_type_fn,
+            get_action_fn=get_action_fn,
+            runs_dir=runs_dir,
+            failure_status=_loop_failure_status(loop_config),
+        )
+    result.loop_commits = ledger
+    if ledger is not None and commit_params is not None and result.status == ExecutionStatus.COMPLETED:
+        # Refusals only log. GitStateUnknownError (a timed-out ref write) is left to
+        # propagate: nobody knows where HEAD is, so the run must stop, not continue.
+        await asyncio.to_thread(
+            collapse_completed_loop, ledger, commit_params, step.name, cwd, cf_client
+        )
+    return result
+
+
+async def _resolve_final_notes(
+    *,
+    result: StepResult,
+    resolve_config: dict[str, object],
+    commit_params: dict[str, object],
+    ledger: LoopCommitLedger | None,
+    step: Any,
+    step_index: int,
+    merged_params: dict[str, object],
+    prior_outputs: dict[str, ActionResult],
+    pipeline_name: str,
+    run_id: str,
+    cwd: str,
+    resolver: Any,
+    cf_client: Any,
+    sdk_session: SDKExecutionSession | None,
+    services: RunServices | None,
+    get_step_type_fn: Any,
+    get_action_fn: Any,
+    runs_dir: Path | None,
+    failure_status: ExecutionStatus,
+) -> StepResult:
+    """Run the loop's resolve dispatch and commit it, when its final review left notes (#287).
+
+    The commit is claimed by the ledger, so the collapse folds the resolution into the
+    loop's one commit. A loop accepted by ``--decision accept`` skips it: the operator
+    accepted the work as it stands. A failed resolve fails the loop, which then does not
+    collapse, so half-resolved work is never folded in.
+    """
+    if result.accepted and result.iteration == 0:
+        _logger.info("loop step %s: accepted by decision; review notes left unresolved", step.name)
+        return result
+    review = final_review(result.action_results, prior_outputs, rounds_run=result.iteration > 0)
+    if review is None or not has_notes(review):
+        return result
+
+    def failed(error: str, actions: list[ActionResult]) -> StepResult:
+        _logger.error("loop %s: %s", step.name, error)
+        return replace(
+            result,
+            status=failure_status,
+            action_results=[*result.action_results, *actions],
+            error=f"loop {step.name}: {error}",
+        )
+
+    try:
+        resolve = resolve_step(resolve_config, review)
+    except ResolveError as exc:
+        return failed(str(exc), [])
+    resolve_prior = {**prior_outputs, "resolve-review": review}
+    resolved = resolve_placeholders(resolve.config, merged_params)
+    dispatch_result = await _execute_step(
+        step=resolve,
+        resolved_config=resolved,
+        step_index=step_index,
+        merged_params=merged_params,
+        prior_outputs=resolve_prior,
+        step_outputs=None,
+        pipeline_name=pipeline_name,
+        run_id=run_id,
+        cwd=cwd,
+        resolver=resolver,
+        cf_client=cf_client,
+        sdk_session=sdk_session,
+        services=services,
+        get_step_type_fn=get_step_type_fn,
+        get_action_fn=get_action_fn,
+        runs_dir=runs_dir,
+    )
+    actions = list(dispatch_result.action_results)
+    if (dispatch_error := _failed_dispatch_error(dispatch_result)) is not None:
+        return failed(f"resolve dispatch failed: {dispatch_error}", actions)
+    commit_result = await _loop_closing_commit(
+        commit_params=commit_params,
+        step=step,
+        step_index=step_index,
+        prior_outputs=resolve_prior,
+        pipeline_name=pipeline_name,
+        run_id=run_id,
+        cwd=cwd,
+        resolver=resolver,
+        cf_client=cf_client,
+        sdk_session=sdk_session,
+        services=services,
+        get_action_fn=get_action_fn,
+    )
+    actions.append(commit_result)
+    if ledger is not None:
+        await asyncio.to_thread(claim_actions, ledger, actions, cwd)
+    if not commit_result.success:
+        return failed(f"resolve commit failed: {commit_result.error}", actions)
+    return replace(result, action_results=[*result.action_results, *actions])
+
+
+async def _loop_closing_commit(
+    *,
+    commit_params: dict[str, object],
+    step: Any,
+    step_index: int,
+    prior_outputs: dict[str, ActionResult],
+    pipeline_name: str,
+    run_id: str,
+    cwd: str,
+    resolver: Any,
+    cf_client: Any,
+    sdk_session: SDKExecutionSession | None,
+    services: RunServices | None,
+    get_action_fn: Any,
+) -> ActionResult:
+    """Run the loop's commit action once more, for work done after its last round."""
+    commit_ctx = ActionContext(
+        pipeline_name=pipeline_name,
+        run_id=run_id,
+        params=commit_params,
+        step_name=step.name,
+        step_index=step_index,
+        prior_outputs=prior_outputs,
+        resolver=resolver,
+        cf_client=cf_client,
+        cwd=cwd,
+        sdk_session=sdk_session,
+        usage_capture=capture_of(services),
+        recipe_sink=sink_of(services),
+    )
+    return await execute_stamped(get_action_fn("commit"), commit_ctx, ActionType.COMMIT)
+
+
+async def _commit_decision_accept(
+    *,
+    result: StepResult,
+    ledger: LoopCommitLedger | None,
+    failure_status: ExecutionStatus,
+    step: Any,
+    cwd: str,
+    **commit_kwargs: Any,
+) -> StepResult:
+    """Commit the acceptance stamped on the review file (#404), claimed for the collapse.
+
+    A failed commit fails the loop: an accept that is stamped but not committed would
+    be lost to the next checkout and still block the next phase.
+    """
+    commit_result = await _loop_closing_commit(step=step, cwd=cwd, **commit_kwargs)
+    if ledger is not None:
+        await asyncio.to_thread(claim_actions, ledger, [commit_result], cwd)
+    if commit_result.success:
+        return replace(result, action_results=[*result.action_results, commit_result])
+    error = f"loop {step.name}: accept commit failed: {commit_result.error}"
+    _logger.error(error)
+    return replace(
+        result,
+        status=failure_status,
+        action_results=[*result.action_results, commit_result],
+        error=error,
+    )
+
+
+def _loop_commit_params(
+    loop_config: LoopConfig,
+    resolved_config: dict[str, object],
+    merged_params: dict[str, object],
+    start_iteration: int,
+) -> dict[str, object] | None:
+    """The loop's round commit params, or ``None`` when it commits no rounds or cannot.
+
+    Computed once per invocation, for the ledger and for the collapse.
+    """
+    if not loop_config.commit_each_iteration:
+        return None
+    try:
+        return round_commit_params(_unpack_body(resolved_config), merged_params, start_iteration)
+    except (CommitScopeUnknownError, UnmappedTemplateError):
+        # The first round's commit fails the loop with this same error (see
+        # _run_loop_rounds), so there is nothing to collapse and nothing to hide.
+        return None
+
+
+async def _run_loop_rounds(
+    *,
+    step: Any,
+    resolved_config: dict[str, object],
+    step_index: int,
+    merged_params: dict[str, object],
+    prior_outputs: dict[str, ActionResult],
+    step_outputs: dict[str, ActionResult] | None = None,
+    pipeline_name: str,
+    run_id: str,
+    cwd: str,
+    resolver: Any,
+    cf_client: Any,
+    sdk_session: SDKExecutionSession | None = None,
+    services: RunServices | None = None,
+    get_step_type_fn: Any,
+    get_action_fn: Any,
+    runs_dir: Path | None = None,
+    start_iteration: int = 1,
+    observer: RunObserver | None = None,
+    ledger: LoopCommitLedger | None = None,
+) -> StepResult:
+    """Run the rounds of a ``loop:`` step type with a multi-step body.
+
     Mirrors ``_execute_loop_step`` semantics but iterates over a ``steps:``
     body rather than a single action.  ``parse_loop_config`` ignores the
-    ``steps`` key, so ``resolved_config`` is passed through unchanged.
+    ``steps`` key, so ``resolved_config`` is passed through unchanged. Each round
+    commit is recorded in ``ledger`` (slice 202); ``_execute_loop_body`` attaches it
+    to the result and collapses it.
     """
     loop_config = parse_loop_config(resolved_config)
 
@@ -1586,6 +2031,8 @@ async def _execute_loop_body(
     if accepted := _loop_accept_decision_result(
         step=step, merged_params=merged_params, start=start_iteration
     ):
+        # The accept goes on the review file, where Context Forge gates on it (#404).
+        await asyncio.to_thread(record_decision_accept, prior_outputs, cwd)
         return accepted
     if skipped := _loop_skip_result(
         step=step, loop_config=loop_config, prior_outputs=prior_outputs, start=start_iteration
@@ -1595,6 +2042,18 @@ async def _execute_loop_body(
     for iteration in range(start_iteration, loop_config.max + 1):
         if iteration > start_iteration:
             earlier_rounds.append(iteration_action_results)
+        # A resume from a parent-conflict pause runs its round on the review that paused.
+        ruled = iteration == start_iteration and PARENT_CONFLICT_RULING in merged_params
+        if loop_config.on_parent_conflict is not None and not ruled:
+            reviews = list(running_prior.values())
+            if pause := check_parent_conflict(reviews, Path(cwd), iteration):
+                return _parent_conflict_result(
+                    step=step,
+                    pause=pause,
+                    iteration=iteration,
+                    action_results=[],
+                    prior_rounds=list(earlier_rounds),
+                )
         iteration_action_results = []
         iteration_step_outputs: dict[str, ActionResult] = {}
         # What the body's actions resolve step names against this round:
@@ -1620,8 +2079,7 @@ async def _execute_loop_body(
                 resolver=resolver,
                 cf_client=cf_client,
                 sdk_session=sdk_session,
-                usage_capture=usage_capture,
-                spend=spend,
+                services=services,
                 get_step_type_fn=get_step_type_fn,
                 get_action_fn=get_action_fn,
                 iteration=iteration,
@@ -1635,6 +2093,9 @@ async def _execute_loop_body(
             # writes across iterations are meant to overwrite.
             for action_index, result in enumerate(inner_result.action_results):
                 key = f"{inner_step_index}-{result.action_type}-{action_index}"
+                # Re-inserted, not overwritten in place: the dict must stay in execution
+                # order, so a reader can tell what ran since the last commit.
+                running_prior.pop(key, None)
                 running_prior[key] = result
 
             # Publish the inner step's verdict-bearing result under its step
@@ -1658,6 +2119,10 @@ async def _execute_loop_body(
                     iteration=iteration,
                     loop_max=loop_config.max,
                 )
+                if ledger is not None:
+                    # This round is redone on resume, but its agent may have committed
+                    # before the pause: claim it now so the chain stays unbroken.
+                    await asyncio.to_thread(claim_actions, ledger, iteration_action_results, cwd)
                 return StepResult(
                     step_name=step.name,
                     step_type=step.step_type,
@@ -1730,15 +2195,22 @@ async def _execute_loop_body(
                     cf_client=cf_client,
                     cwd=cwd,
                     sdk_session=sdk_session,
-                    usage_capture=usage_capture,
+                    usage_capture=capture_of(services),
+                    recipe_sink=sink_of(services),
                     step_outputs=visible_step_outputs,
                     iteration=iteration,
                 )
-                commit_result = await get_action_fn("commit").execute(commit_ctx)
+                commit_result = await execute_stamped(
+                    get_action_fn("commit"), commit_ctx, ActionType.COMMIT
+                )
             iteration_action_results.append(commit_result)
+            if ledger is not None:
+                # The round's dispatch agent may have committed too: claim all of it.
+                await asyncio.to_thread(claim_actions, ledger, iteration_action_results, cwd)
             # Same key scheme as the inner-step loop above; len(inner_steps)
             # is one past the last real inner_step_index, so it can't collide.
             commit_key = f"{len(inner_steps)}-{commit_result.action_type}-0"
+            running_prior.pop(commit_key, None)
             running_prior[commit_key] = commit_result
             _report_round(observer, step.name, iteration, iteration_action_results)
             # A failed round commit ends the loop: continuing would let the next
@@ -1784,7 +2256,18 @@ async def _execute_loop_body(
                 iteration=iteration,
             )
 
-    # Max iterations exhausted
+    # Max iterations exhausted. A parent conflict is asked about before ``accept_if``.
+    if loop_config.on_parent_conflict is not None:
+        reviews = list(running_prior.values())
+        if pause := check_parent_conflict(reviews, Path(cwd), loop_config.max):
+            return _parent_conflict_result(
+                step=step,
+                pause=pause,
+                iteration=loop_config.max,
+                action_results=iteration_action_results,
+                prior_rounds=earlier_rounds,
+                exhausted=True,
+            )
     return _loop_exhaust_result(
         step=step,
         loop_config=loop_config,
@@ -1904,8 +2387,7 @@ async def _execute_each_step(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None = None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     runs_dir: Path | None = None,
@@ -1969,8 +2451,7 @@ async def _execute_each_step(
                     resolver=resolver,
                     cf_client=cf_client,
                     sdk_session=sdk_session,
-                    usage_capture=usage_capture,
-                    spend=spend,
+                    services=services,
                     get_step_type_fn=get_step_type_fn,
                     get_action_fn=get_action_fn,
                     runs_dir=runs_dir,
@@ -2094,7 +2575,9 @@ def _item_outcome(
     if final is None or final.status not in (ExecutionStatus.FAILED, ExecutionStatus.PAUSED):
         return None, ExecutionStatus.COMPLETED
     if final.status is ExecutionStatus.PAUSED:
-        return f"paused at step {final.step_name}", ExecutionStatus.PAUSED
+        # A step waiting on an answer or a reset says why in its error (#406).
+        why = f": {final.error}" if final.error else ""
+        return f"paused at step {final.step_name}{why}", ExecutionStatus.PAUSED
     # A crossed cost cap ends the run under either policy: continuing would keep spending.
     stop = policy is ItemFailurePolicy.STOP or _crossed_cost_cap(final)
     return _item_failure_reason(final), ExecutionStatus.FAILED if stop else ExecutionStatus.COMPLETED
@@ -2164,8 +2647,6 @@ async def _run_each_item(
 # Fan-out step executor
 # ---------------------------------------------------------------------------
 
-_POOL_PREFIX = "pool:"
-
 
 async def _execute_fan_out_step(
     *,
@@ -2181,8 +2662,7 @@ async def _execute_fan_out_step(
     resolver: Any,
     cf_client: Any,
     sdk_session: SDKExecutionSession | None = None,
-    usage_capture: UsageCapture | None = None,
-    spend: RunSpend | None = None,
+    services: RunServices | None = None,
     get_step_type_fn: Any,
     get_action_fn: Any,
     runs_dir: Path | None = None,
@@ -2202,7 +2682,7 @@ async def _execute_fan_out_step(
 
     # 1. Build model list — call resolver.resolve() once per branch, keep profile.
     try:
-        if isinstance(models_raw, str) and models_raw.startswith(_POOL_PREFIX):
+        if isinstance(models_raw, str) and models_raw.startswith(POOL_PREFIX):
             n = int(resolved_config.get("n", 1))  # type: ignore[arg-type]
             pool_ref = models_raw  # e.g. "pool:review"
             branch_models: list[tuple[str, str | None]] = [resolver.resolve(pool_ref) for _ in range(n)]
@@ -2257,8 +2737,7 @@ async def _execute_fan_out_step(
             resolver=resolver,
             cf_client=cf_client,
             sdk_session=None,  # never propagate session into branches
-            usage_capture=usage_capture,
-            spend=spend,
+            services=services,
             get_step_type_fn=get_step_type_fn,
             get_action_fn=get_action_fn,
             runs_dir=runs_dir,

@@ -138,7 +138,10 @@ def test_a_summary_failure_does_not_undo_an_accepted_artifact() -> None:
         (FailureKind.STALL, FailureClass.STALL),
         (FailureKind.PROVIDER_ERROR, FailureClass.DISPATCH_ERROR),
         (FailureKind.ARTIFACT_MISSING, FailureClass.NO_ARTIFACT),
+        (FailureKind.ARTIFACT_INVALID, FailureClass.INVALID_ARTIFACT),
         (FailureKind.COST_CAP, FailureClass.COST_CAP),
+        (FailureKind.TOOL_ISOLATION, FailureClass.TOOL_ISOLATION),
+        (FailureKind.CONTEXT_CEILING, FailureClass.CONTEXT_CEILING),
     ],
 )
 def test_a_failed_phase_step_is_classified_by_its_stamped_kind(
@@ -152,6 +155,21 @@ def test_a_failed_phase_step_is_classified_by_its_stamped_kind(
     assert (reading.outcome, reading.failure_class) == (ReplayOutcome.FAILED, expected)
     assert reading.failure_detail == "why it failed"
     assert reading.rounds is None
+
+
+def test_a_paused_phase_step_is_classified_by_its_stamped_kind() -> None:
+    """#406: a writer that left no artifact pauses the run; replay still says why."""
+    waiting = action(
+        "dispatch", success=False, error="no design", failure_kind=FailureKind.AGENT_QUESTION.value
+    )
+    state = run("r6p", [step("design-0", "design", [waiting], status="paused")], status="paused")
+
+    reading = read_outcome(state)
+
+    assert (reading.outcome, reading.failure_class) == (
+        ReplayOutcome.FAILED,
+        FailureClass.AGENT_QUESTION,
+    )
 
 
 @pytest.mark.parametrize("kind", list(FailureKind))
@@ -275,3 +293,34 @@ def test_a_state_from_before_prompt_identity_has_none() -> None:
     reading = read_outcome(run("r14", [_phase("PASS"), step("loop-1", "loop")]))
 
     assert reading.prompt is None and reading.task_prompt is None
+
+
+def test_a_failed_dispatch_with_no_usage_record_reads_the_stamped_effort() -> None:
+    failed = action(
+        "dispatch", model="m", profile="sdk", success=False, error="boom", effort_stamp="high"
+    )
+    state = run("r15", [step("design-0", "design", [failed], status="failed")], status="failed")
+
+    reading = read_outcome(state)
+
+    assert reading.effort_sent == "high"
+
+
+def test_the_stamp_wins_over_the_usage_records_effort() -> None:
+    dispatch = action(
+        "dispatch",
+        model="m",
+        profile="sdk",
+        usage_record=usage(effort="low"),
+        effort_stamp="high",
+    )
+    state = run("r16", [step("design-0", "design", [dispatch]), step("loop-1", "loop")])
+
+    assert read_outcome(state).effort_sent == "high"
+
+
+def test_a_record_with_no_stamp_still_reads_the_usage_effort() -> None:
+    dispatch = action("dispatch", model="m", profile="sdk", usage_record=usage(effort="medium"))
+    state = run("r17", [step("design-0", "design", [dispatch]), step("loop-1", "loop")])
+
+    assert read_outcome(state).effort_sent == "medium"

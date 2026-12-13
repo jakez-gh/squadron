@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock, MagicMock, patch
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -21,7 +22,13 @@ from tests.pipeline.actions.dispatch_helpers import make_context as _make_contex
 from tests.pipeline.actions.dispatch_helpers import make_registry as _make_registry
 from tests.pipeline.actions.dispatch_helpers import openrouter_profile as _openrouter_profile
 from tests.pipeline.actions.dispatch_helpers import sdk_profile as _sdk_profile
-from tests.pipeline.conftest import typed_config
+from tests.pipeline.actions.line_pass_support import (
+    NOT_GATING_TITLES,
+    prepare_repo,
+    run_line_pass_review,
+)
+from tests.pipeline.conftest import below_step_notice, typed_config
+from tests.recipes.support import FakeRecipeSink
 
 
 @pytest.fixture
@@ -110,7 +117,7 @@ async def test_execute_profile_from_alias(action: DispatchAction) -> None:
     ):
         result = await action.execute(ctx)
 
-    mock_get_profile.assert_called_once_with("openrouter")
+    assert mock_get_profile.call_args_list == [call("openrouter")] * 2
     assert result.metadata["profile"] == "openrouter"
 
 
@@ -130,7 +137,7 @@ async def test_execute_profile_override(action: DispatchAction) -> None:
     ):
         result = await action.execute(ctx)
 
-    mock_get_profile.assert_called_once_with("openai")
+    assert mock_get_profile.call_args_list == [call("openai")] * 2
     assert result.metadata["profile"] == "openai"
 
 
@@ -150,7 +157,7 @@ async def test_execute_default_profile(action: DispatchAction) -> None:
     ):
         result = await action.execute(ctx)
 
-    mock_get_profile.assert_called_once_with(ProfileName.SDK)
+    assert mock_get_profile.call_args_list == [call(ProfileName.SDK)] * 2
     assert result.metadata["profile"] == ProfileName.SDK
 
 
@@ -650,7 +657,7 @@ class TestFeedbackReview:
             prior_outputs={"0-review-0": _review_result(_DESIGN)},
         )
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert "[concern] Plan argument is ignored (sources.py:12)" in prompt
         assert f"Revise `{_DESIGN}` in place; do not create a new file." in prompt
@@ -661,7 +668,7 @@ class TestFeedbackReview:
             prior_outputs={"0-review-0": _review_result(_DESIGN)},
         )
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert prompt.startswith("Keep the API section.")
         assert "Plan argument is ignored" in prompt
@@ -675,7 +682,7 @@ class TestFeedbackReview:
             },
         )
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert "Create a slice design" not in prompt
         assert "Plan argument is ignored" in prompt
@@ -686,7 +693,7 @@ class TestFeedbackReview:
             prior_outputs={"0-review-0": _review_result(_DESIGN)},
         )
 
-        assert action._resolve_prompt(ctx).text == (
+        assert below_step_notice(action._resolve_prompt(ctx).text) == (
             "Address the following findings from the prior review (verdict: CONCERNS):\n"
             "\n"
             "- [concern] Plan argument is ignored (sources.py:12)\n"
@@ -699,11 +706,16 @@ class TestFeedbackReview:
     def test_fallback_path_appends_revise_guidance(self, action: DispatchAction) -> None:
         ctx = _make_context(params={}, prior_outputs={"0-review-0": _review_result(_DESIGN)})
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert prompt.endswith(
             "- [concern] Plan argument is ignored (sources.py:12)\n\n" + REVISE_GUIDANCE
         )
+
+    def test_revise_guidance_offers_decide_test_and_cut(self) -> None:
+        # Edge cases go to a one-line Test Cases entry, not design prose.
+        for resolution in ("- Decide:", "- Test:", "- Cut:", "Test Cases section", "NOTE"):
+            assert resolution in REVISE_GUIDANCE
 
     def test_no_findings_prompt_omits_revise_guidance(self, action: DispatchAction) -> None:
         review = ActionResult(
@@ -711,7 +723,7 @@ class TestFeedbackReview:
         )
         ctx = _make_context(params={}, prior_outputs={"0-review-0": review})
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert "initial improvement pass" in prompt
         assert REVISE_GUIDANCE not in prompt
@@ -729,7 +741,7 @@ class TestFeedbackReview:
         )
         ctx = _make_context(params={"feedback": "review"}, prior_outputs={"0-review-0": review})
 
-        prompt = action._resolve_prompt(ctx).text
+        prompt = below_step_notice(action._resolve_prompt(ctx).text)
 
         assert "- [concern] Missing test — " + _PARTS[0] in prompt
         assert "- [fail] Wrong order — " + _PARTS[1] in prompt
@@ -784,17 +796,22 @@ class TestDispatchStepFeedback:
 
 
 async def _config_with_profile(
-    action: DispatchAction, profile: ProviderProfile, auto_memory: bool = True
+    action: DispatchAction,
+    profile: ProviderProfile,
+    auto_memory: bool = True,
+    claude_settings: str = "",
 ) -> AgentConfig:
     mock_registry = _make_registry(_make_agent_mock("ok"))
+    values: dict[str, object] = {
+        "pipeline.auto_memory": auto_memory,
+        "pipeline.user_settings": False,
+        "pipeline.claude_settings": claude_settings,
+    }
     with (
         patch(f"{_P}.get_registry", return_value=mock_registry),
         patch(f"{_P}.get_profile", return_value=profile),
         patch(f"{_P}.ensure_provider_loaded"),
-        patch(
-            f"{_P}.get_typed_config",
-            typed_config({"pipeline.auto_memory": auto_memory, "pipeline.user_settings": False}),
-        ),
+        patch(f"{_P}.get_typed_config", typed_config(values)),
     ):
         await action.execute(_make_context())
     return mock_registry.spawn.call_args[0][0]
@@ -810,9 +827,19 @@ async def test_sdk_dispatch_uses_pipeline_settings(action: DispatchAction, auto_
 
 @pytest.mark.asyncio
 async def test_non_sdk_dispatch_leaves_settings_unset(action: DispatchAction) -> None:
-    config = await _config_with_profile(action, _openrouter_profile())
+    config = await _config_with_profile(action, _openrouter_profile(), claude_settings="{}")
     assert config.setting_sources is None
     assert config.auto_memory is False
+    assert config.claude_settings is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [('{"sandbox":{}}', '{"sandbox":{}}'), ("", None)])
+async def test_sdk_dispatch_carries_claude_settings(
+    action: DispatchAction, configured: str, expected: str | None
+) -> None:
+    config = await _config_with_profile(action, _sdk_profile(), claude_settings=configured)
+    assert config.claude_settings == expected
 
 
 @pytest.mark.asyncio
@@ -830,7 +857,13 @@ async def test_sdk_one_shot_records_prompt_and_settings(
         patch(f"{_P}.ensure_provider_loaded"),
         patch(
             f"{_P}.get_typed_config",
-            typed_config({"pipeline.auto_memory": auto_memory, "pipeline.user_settings": False}),
+            typed_config(
+                {
+                    "pipeline.auto_memory": auto_memory,
+                    "pipeline.user_settings": False,
+                    "pipeline.claude_settings": "",
+                }
+            ),
         ),
     ):
         result = await action.execute(ctx)
@@ -838,3 +871,17 @@ async def test_sdk_one_shot_records_prompt_and_settings(
     assert result.metadata["system_prompt_mode"] == "preset+append"
     assert result.metadata["setting_sources"] == "project"
     assert result.metadata["auto_memory"] is auto_memory
+
+
+# --- Slice 437: the reviser never sees a not-gating finding --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reviser_findings_block_holds_no_not_gating_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_config_paths: dict[str, Path]
+) -> None:
+    repo = prepare_repo(tmp_path, monkeypatch)
+    review, _ = await run_line_pass_review(repo, monkeypatch, FakeRecipeSink())
+    block = DispatchAction._findings_block(review)  # pyright: ignore[reportPrivateUsage]
+    assert "x-gate" in block and "h-gate" in block
+    assert not [title for title in NOT_GATING_TITLES if title in block]

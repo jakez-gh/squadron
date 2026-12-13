@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
 from squadron.documents.frontmatter import read_frontmatter
-from squadron.integrations.context_forge import ARCHITECTURE_DIR
+from squadron.integrations.context_forge import architecture_doc_path
 from squadron.pipeline.git_ops import GitEnvironmentError, SliceNotInPlanError
 from squadron.review.git_utils import run_git
 from squadron.review.parts import worst_verdict
@@ -57,6 +57,10 @@ class CommitSubject(StrEnum):
     ARCHITECTURE = "architecture"
     CODE = "code"
     DEVLOG = "devlog"
+    FIX = "fix"  # slice 423: every changed path, message from the fix report
+    # slice 429: a revision after a review of a fix; every changed path but review files,
+    # message from the step. Planned by ``fix_revision_commit_plan``, never by candidates.
+    FIX_REVISION = "fix-revision"
 
 
 class CommitTargetError(ValueError):
@@ -159,6 +163,10 @@ class SubjectPaths:
         """Whether ``repo_path`` is the target's artifact itself (not a review, plan or DEVLOG)."""
         return any(c.is_artifact and c.repo_path == repo_path for c in self.candidates)
 
+    def artifact_repo_paths(self) -> list[str]:
+        """The target's artifact files, as the repository root names them."""
+        return [c.repo_path for c in self.candidates if c.is_artifact]
+
     def contains(self, repo_path: str) -> bool:
         """Whether ``repo_path`` (relative to the repository root) belongs to the target."""
         return any(c.repo_path == repo_path for c in self.candidates) or self.is_archived_review(
@@ -247,7 +255,7 @@ def build_commit_plan(target: CommitTarget, cwd: Path, cf_client: CfClientProtoc
             else ArtifactChange.REVISE
         ),
         review_staged=bool(reviews),
-        review_verdict=_staged_verdict(reviews, cwd),
+        review_verdict=staged_verdict([cwd / review.path for review in reviews]),
     )
     return CommitPlan(
         paths=paths,
@@ -257,13 +265,13 @@ def build_commit_plan(target: CommitTarget, cwd: Path, cf_client: CfClientProtoc
     )
 
 
-def _staged_verdict(reviews: list[_Candidate], cwd: Path) -> str | None:
-    """The worst verdict across the staged review parts, or None if any is unreadable.
+def staged_verdict(review_files: Sequence[Path]) -> str | None:
+    """The worst verdict across the review parts, or None if any is unreadable.
 
     A split review is judged by its worst part, as the review action folds it; a
     part with no readable verdict leaves the message without one (each is logged).
     """
-    verdicts = [read_review_verdict(cwd / review.path) for review in reviews]
+    verdicts = [read_review_verdict(review_file) for review_file in review_files]
     readable = [v for v in verdicts if v is not None]
     if not readable or len(readable) < len(verdicts):
         return None
@@ -322,13 +330,24 @@ def _candidates(
             return paths
         case CommitSubject.DESIGN | CommitSubject.TASKS:
             paths = _slice_candidates(target, cwd, root, cf_client)
+        case CommitSubject.FIX:
+            # A fix commit stages the tree's changed paths (fix_commit_plan), never candidates.
+            raise CommitTargetError("a fix commit has no candidate paths; use fix_commit_plan")
+        case CommitSubject.FIX_REVISION:
+            raise CommitTargetError(
+                "a fix-revision commit has no candidate paths; use fix_revision_commit_plan"
+            )
     return [*paths, _candidate(DEVLOG_FILE, cwd, root)]
 
 
 def _slice_candidates(
     target: CommitTarget, cwd: Path, root: Path, cf_client: CfClientProtocol
 ) -> list[_Candidate]:
-    """The slice artifact, its review, and the slice plan file."""
+    """The slice artifact, its review, and its parent documents.
+
+    Parents are staged as context: the slice plan always, and the slice design for a
+    tasks commit, since a tasks review's resolution routinely edits the design.
+    """
     from squadron.events.builtin.artifact_paths import artifact_paths
     from squadron.pipeline.steps.phase import ArtifactKind
 
@@ -336,11 +355,13 @@ def _slice_candidates(
     kind = ArtifactKind.DESIGN if target.subject is CommitSubject.DESIGN else ArtifactKind.TASKS
     found = [_candidate(p, cwd, root, is_artifact=True) for p in artifact_paths(kind, info)]
     found += _review_candidates(target, info, cwd, root)
+    if kind is ArtifactKind.TASKS:
+        found += [
+            _candidate(p, cwd, root, is_context=True) for p in artifact_paths(ArtifactKind.DESIGN, info)
+        ]
     slice_plan = str(cf_client.get_project().slice_plan)
     if slice_plan:
-        # cf reports the plan as a bare stem; tolerate one that already has its suffix.
-        plan_file = slice_plan if slice_plan.endswith(".md") else f"{slice_plan}.md"
-        found.append(_candidate(f"{ARCHITECTURE_DIR}/{plan_file}", cwd, root, is_context=True))
+        found.append(_candidate(architecture_doc_path(slice_plan), cwd, root, is_context=True))
     return found
 
 

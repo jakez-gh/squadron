@@ -37,6 +37,10 @@ class BranchStepType:
     def step_type(self) -> str:
         return StepTypeName.BRANCH
 
+    @property
+    def known_keys(self) -> frozenset[str]:
+        return _ALLOWED_KEYS
+
     def validate(self, config: StepConfig) -> list[ValidationError]:
         errors: list[ValidationError] = []
         cfg = config.config
@@ -64,6 +68,10 @@ class BranchStepType:
                 self._error(key, f"unknown key '{key}'; branch accepts {sorted(_ALLOWED_KEYS)}")
             )
         return errors
+
+    def needs_context_forge(self, config: StepConfig) -> bool:
+        """Treated as needing Context Forge: sq run checks it before the first step."""
+        return True
 
     def expand(self, config: StepConfig) -> list[tuple[str, dict[str, object]]]:
         cfg = config.config

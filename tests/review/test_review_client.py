@@ -14,12 +14,25 @@ from squadron.core.models import AgentConfig, AgentState, Effort, Message, Messa
 from squadron.project_rules.conventions import ConventionsSource
 from squadron.providers.base import ProviderCapabilities
 from squadron.providers.errors import EmptyFinalTurnError
+from squadron.providers.sdk.settings import REVIEW_SETTING_SOURCES
 from squadron.review.git_utils import EmptyDiffError
 from squadron.review.models import ReviewResult, Verdict, VerdictSource
-from squadron.review.review_client import InjectedPrompt, _write_prompt_log, run_review_with_profile
+
+# The log writer's format is asserted directly, so the test reaches the private helper.
+from squadron.review.review_client import (
+    NO_TOOLS_NOTICE,
+    InjectedPrompt,
+    _write_prompt_log,  # pyright: ignore[reportPrivateUsage]
+    run_review_with_profile,
+)
 from squadron.review.templates import ReviewTemplate
 
 _P = "squadron.review.review_client"
+
+
+def _fake_injection(prompt: str, *args: object, **kwargs: object) -> InjectedPrompt:
+    """Stand-in for _inject_file_contents: no conventions, the prompt unchanged."""
+    return InjectedPrompt(prompt, None, ConventionsSource.NONE)
 
 
 def _make_template(
@@ -33,7 +46,7 @@ def _make_template(
         system_prompt="You are a reviewer.",
         allowed_tools=[],
         permission_mode="bypassPermissions",
-        setting_sources=None,
+        setting_sources=list(REVIEW_SETTING_SOURCES),
         required_inputs=[],
         optional_inputs=[],
         prompt_template="Review: {input}",
@@ -225,7 +238,7 @@ class TestFileInjection:
             patch(f"{_P}.ensure_provider_loaded"),
             patch(
                 f"{_P}._inject_file_contents",
-                side_effect=lambda p, *a, **k: InjectedPrompt(p, None, ConventionsSource.NONE),
+                side_effect=_fake_injection,
             ) as mock_inject,
         ):
             from squadron.providers.base import AuthType, ProviderType
@@ -702,14 +715,30 @@ class TestReviewResultToolTelemetry:
             await self._run({"tools_given": ["read_file"], "tool_calls_made": 0})
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("no tool calls" in r.getMessage() for r in warnings)
+        assert any("no successful tool calls" in r.getMessage() for r in warnings)
+
+    @pytest.mark.asyncio
+    async def test_only_failed_calls_logs_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING, logger="squadron.review.review_client"):
+            await self._run(
+                {"tools_given": ["read_file"], "tool_calls_made": 2, "failed_tool_calls": 2}
+            )
+
+        assert any("no successful tool calls" in r.getMessage() for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_calls_made_logs_no_warning(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.WARNING, logger="squadron.review.review_client"):
             await self._run({"tools_given": ["read_file"], "tool_calls_made": 4})
 
-        assert not [r for r in caplog.records if "no tool calls" in r.getMessage()]
+        assert not [r for r in caplog.records if "no successful tool calls" in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_no_tools_offered_logs_no_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING, logger="squadron.review.review_client"):
+            await self._run(None)
+
+        assert not [r for r in caplog.records if "no successful tool calls" in r.getMessage()]
 
 
 class TestStopReasonEvidenceReadBack:
@@ -785,7 +814,7 @@ class TestDiffCoverageCap:
 
     @pytest.mark.asyncio
     async def test_truncated_diff_zero_tool_calls_pass_becomes_concerns(
-        self, patch_config_paths
+        self, patch_config_paths: dict[str, Path]
     ) -> None:
         from squadron.config.manager import set_config
         from squadron.review.models import Verdict, VerdictSource
@@ -1064,6 +1093,57 @@ class TestDefaultSystemPromptPreset:
         assert template.system_prompt in config.instructions
 
     @pytest.mark.asyncio
+    async def test_sdk_review_without_tools_leaves_preset_flag_off(self) -> None:
+        """A no-tools SDK review gets no preset: its tool-use text makes a model write tool
+        calls it cannot make and end its turn with no review (slice 425 walkthrough)."""
+        template = _make_template()
+        mock_provider = _make_mock_provider(can_read_files=True)
+
+        with (
+            patch(f"{_P}.get_profile") as mock_get_profile,
+            patch(f"{_P}.get_provider", return_value=mock_provider),
+            patch(f"{_P}.ensure_provider_loaded"),
+        ):
+            from squadron.providers.base import AuthType, ProfileName, ProviderType
+            from squadron.providers.profiles import ProviderProfile
+
+            mock_get_profile.return_value = ProviderProfile(
+                name=ProfileName.SDK,
+                provider=ProviderType.SDK,
+                auth_type=AuthType.SESSION,
+            )
+            await run_review_with_profile(template, {"input": "file.md"}, profile="sdk", no_tools=True)
+
+        config = mock_provider.create_agent.call_args[0][0]
+        assert config.allowed_tools == []
+        assert config.use_default_system_prompt is False
+        assert template.system_prompt in (config.instructions or "")
+        assert NO_TOOLS_NOTICE in (config.instructions or "")
+
+    @pytest.mark.asyncio
+    async def test_review_with_tools_has_no_no_tools_notice(self) -> None:
+        template = _make_template()
+        mock_provider = _make_mock_provider(can_read_files=True)
+
+        with (
+            patch(f"{_P}.get_profile") as mock_get_profile,
+            patch(f"{_P}.get_provider", return_value=mock_provider),
+            patch(f"{_P}.ensure_provider_loaded"),
+        ):
+            from squadron.providers.base import AuthType, ProfileName, ProviderType
+            from squadron.providers.profiles import ProviderProfile
+
+            mock_get_profile.return_value = ProviderProfile(
+                name=ProfileName.SDK,
+                provider=ProviderType.SDK,
+                auth_type=AuthType.SESSION,
+            )
+            await run_review_with_profile(template, {"input": "file.md"}, profile="sdk")
+
+        config = mock_provider.create_agent.call_args[0][0]
+        assert NO_TOOLS_NOTICE not in (config.instructions or "")
+
+    @pytest.mark.asyncio
     async def test_non_sdk_review_leaves_preset_flag_off(self) -> None:
         template = _make_template()
         mock_provider = _make_mock_provider()
@@ -1191,7 +1271,12 @@ class TestRecoveryTurn:
         provider.create_agent = AsyncMock(return_value=agent)
         return provider, sent
 
-    async def _run(self, provider: MagicMock, max_output_tokens: int | None = None) -> ReviewResult:
+    async def _run(
+        self,
+        provider: MagicMock,
+        max_output_tokens: int | None = None,
+        template: ReviewTemplate | None = None,
+    ) -> ReviewResult:
         from squadron.providers.profiles import ProviderProfile
 
         with (
@@ -1203,11 +1288,43 @@ class TestRecoveryTurn:
                 name="openai", provider="openai", api_key_env="OPENAI_API_KEY"
             )
             return await run_review_with_profile(
-                _make_template(),
+                template or _make_template(),
                 {"input": "file.md"},
                 profile="openai",
                 max_output_tokens=max_output_tokens,
             )
+
+    @pytest.mark.asyncio
+    async def test_decisions_reply_gets_no_review_recovery(self) -> None:
+        from dataclasses import replace
+
+        from squadron.review.templates import TemplateOutput
+
+        provider, sent = self._scripted_provider(
+            ["F1: KEEP — the guard is missing on the failure path\nF2: DROP — style only\n"]
+        )
+        decisions_template = replace(_make_template(), output=TemplateOutput.DECISIONS)
+
+        result = await self._run(provider, template=decisions_template)
+
+        assert len(sent) == 1
+        assert result.recovery_turn_used is False
+        assert "F1: KEEP" in result.raw_output
+
+    @pytest.mark.asyncio
+    async def test_groups_reply_gets_no_review_recovery(self) -> None:
+        from dataclasses import replace
+
+        from squadron.review.templates import TemplateOutput
+
+        provider, sent = self._scripted_provider(['{"groups": [["A1", "B2"]]}'])
+        groups_template = replace(_make_template(), output=TemplateOutput.GROUPS)
+
+        result = await self._run(provider, template=groups_template)
+
+        assert len(sent) == 1
+        assert result.recovery_turn_used is False
+        assert '"groups"' in result.raw_output
 
     @pytest.mark.asyncio
     async def test_text_tool_call_reply_is_recovered(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -1464,7 +1581,9 @@ class TestRunCost:
             patch(f"{_P}.get_profile") as mock_get_profile,
             patch(f"{_P}.get_provider", return_value=provider),
             patch(f"{_P}.ensure_provider_loaded"),
-            patch(f"{_P}.time.monotonic", side_effect=clock),
+            # The module's own `time` name only: patching time.monotonic itself would also
+            # feed the event loop's clock (the review call's deadline reads it, #354).
+            patch(f"{_P}.time", **{"monotonic.side_effect": clock}),
         ):
             mock_get_profile.return_value = ProviderProfile(name="p", provider=provider_type)
             return await run_review_with_profile(_make_template(), {"input": "file.md"}, profile="p")
@@ -1474,7 +1593,7 @@ class TestRunCost:
     async def test_duration_is_stamped_for_every_provider(self, provider_type: str) -> None:
         result = await self._run(provider_type, _make_mock_agent(), clock=[100.0, 103.5])
 
-        assert result.duration_seconds == pytest.approx(3.5)
+        assert result.duration_seconds == 3.5
 
     @pytest.mark.asyncio
     async def test_stamped_turns_and_usage_land_on_result(self) -> None:
@@ -1517,7 +1636,7 @@ class TestRunCost:
             await self._run("openai", agent, clock=[10.0, 12.25])
 
         assert exc_info.value is raised
-        assert raised.duration_seconds == pytest.approx(2.25)
+        assert raised.duration_seconds == 2.25
         agent.shutdown.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1729,3 +1848,203 @@ async def test_pricing_warned_set_is_the_callers() -> None:
         )
 
     assert resolve.call_args.args[3] is run_warned
+
+
+_TAGGED_REVIEW = """\
+**Verdict:** CONCERNS
+
+## Findings
+
+### [CONCERN] Canonical
+category: security-hygiene
+location: src/a.py:1
+A secret is hardcoded.
+
+### [CONCERN] Non canonical
+category: Test Debt
+location: src/b.py:2
+No test covers the branch.
+
+### [CONCERN] Out of vocabulary
+category: error-handling
+location: src/c.py:3
+The exception is swallowed.
+
+### [CONCERN] Untagged
+location: src/d.py:4
+Something else is wrong.
+"""
+
+_UNTAGGED_REVIEW = """\
+**Verdict:** CONCERNS
+
+## Findings
+
+### [CONCERN] First
+location: src/a.py:1
+Problem one.
+
+### [CONCERN] Second
+location: src/b.py:2
+Problem two.
+"""
+
+_NO_FINDINGS_REVIEW = "**Verdict:** PASS\n\n## Findings\n"
+
+
+async def _review(response: str, *, name: str, normalize: bool) -> ReviewResult:
+    template = _make_template()
+    template.name = name
+    template.normalize_categories = normalize
+    mock_provider = _make_mock_provider(agent=_make_mock_agent(response))
+    with (
+        patch(f"{_P}.get_profile") as mock_get_profile,
+        patch(f"{_P}.get_provider", return_value=mock_provider),
+        patch(f"{_P}.ensure_provider_loaded"),
+    ):
+        from squadron.providers.profiles import ProviderProfile
+
+        mock_get_profile.return_value = ProviderProfile(
+            name="openai", provider="openai", api_key_env="OPENAI_API_KEY"
+        )
+        return await run_review_with_profile(
+            template, {"input": "file.md"}, profile="openai", model="gpt-4o"
+        )
+
+
+def _category_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "squadron.review.categories"]
+
+
+class TestCategoryNormalization:
+    """The parse hook normalizes categories only for templates that opt in (slice 402)."""
+
+    @pytest.mark.asyncio
+    async def test_flagged_template_normalizes_every_finding(self) -> None:
+        result = await _review(_TAGGED_REVIEW, name="code", normalize=True)
+
+        assert [f.category for f in result.findings] == ["security-hygiene", "test-debt", "other", None]
+        assert [f.raw_category for f in result.findings] == [None, "Test Debt", "error-handling", None]
+        assert result.categories_normalized is True
+
+    @pytest.mark.asyncio
+    async def test_unflagged_template_keeps_the_raw_strings(self) -> None:
+        result = await _review(_TAGGED_REVIEW, name="arch", normalize=False)
+
+        assert [f.category for f in result.findings] == [
+            "security-hygiene",
+            "Test Debt",
+            "error-handling",
+            None,
+        ]
+        assert all(f.raw_category is None for f in result.findings)
+        assert result.categories_normalized is False
+
+    @pytest.mark.asyncio
+    async def test_no_tags_at_all_warns_and_never_becomes_other(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="squadron.review.categories"):
+            result = await _review(_UNTAGGED_REVIEW, name="code", normalize=True)
+
+        assert [f.category for f in result.findings] == [None, None]
+        assert "Template 'code'" in caplog.text
+        assert "none of its 2 findings" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_review_with_no_findings_logs_no_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="squadron.review.categories"):
+            result = await _review(_NO_FINDINGS_REVIEW, name="code", normalize=True)
+
+        assert result.findings == []
+        assert result.categories_normalized is True
+        assert _category_warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_review_with_one_tagged_finding_logs_no_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="squadron.review.categories"):
+            await _review(_TAGGED_REVIEW, name="code", normalize=True)
+
+        assert _category_warnings(caplog) == []
+
+
+class TestGroupsTemplateGetsNothingAdded:
+    """Slice 435 D5: the dedupe call gets its template's system text and built prompt alone."""
+
+    @staticmethod
+    def _dedupe() -> ReviewTemplate:
+        from squadron.review.templates import load_template
+
+        builtin = Path(__file__).resolve().parents[2] / "src/squadron/data/templates/dedupe.yaml"
+        return load_template(builtin)
+
+    def test_system_prompt_is_the_template_text_alone(self) -> None:
+        from squadron.review.review_client import assemble_system_prompt
+
+        dedupe = self._dedupe()
+        assert assemble_system_prompt(dedupe, "some rules", no_tools=True) == dedupe.system_prompt
+
+    async def _run(self, can_read_files: bool, cwd: Path) -> tuple[MagicMock, list[str]]:
+        from squadron.providers.base import AuthType, ProfileName, ProviderType
+        from squadron.providers.profiles import ProviderProfile
+
+        sent: list[str] = []
+        agent = _make_mock_agent('{"groups": []}')
+        replying = agent.handle_message
+
+        def _recording(message: Message) -> AsyncIterator[Message]:
+            sent.append(message.content)
+            return replying(message)
+
+        agent.handle_message = _recording
+        provider = _make_mock_provider(can_read_files=can_read_files, agent=agent)
+        with (
+            patch(f"{_P}.get_profile") as mock_get_profile,
+            patch(f"{_P}.get_provider", return_value=provider),
+            patch(f"{_P}.ensure_provider_loaded"),
+        ):
+            mock_get_profile.return_value = ProviderProfile(
+                name=ProfileName.SDK, provider=ProviderType.SDK, auth_type=AuthType.SESSION
+            )
+            await run_review_with_profile(
+                self._dedupe(),
+                {"findings": self._findings(cwd), "cwd": str(cwd)},
+                profile="sdk",
+                no_tools=True,
+                allowed_tools=[],
+                convention_root=str(cwd),
+            )
+        return provider, sent
+
+    @staticmethod
+    def _findings(cwd: Path) -> str:
+        # A findings text that is also a real file path: the file-content injection would
+        # read it on a provider that cannot read files.
+        path = cwd / "findings.md"
+        path.write_text("A1 [FAIL] t\n  location: x\n  d\n", encoding="utf-8")
+        return str(path)
+
+    @staticmethod
+    def _project(tmp_path: Path) -> Path:
+        (tmp_path / "project-documents").mkdir()
+        (tmp_path / "CLAUDE.md").write_text("# Conventions\n\nAlways x.\n", encoding="utf-8")
+        return tmp_path
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("can_read_files", [True, False])
+    @pytest.mark.usefixtures("conventions_injected")
+    async def test_provider_gets_the_system_text_and_built_prompt_unchanged(
+        self, tmp_path: Path, can_read_files: bool
+    ) -> None:
+        cwd = self._project(tmp_path)
+        provider, sent = await self._run(can_read_files, cwd)
+
+        dedupe = self._dedupe()
+        config = provider.create_agent.call_args[0][0]
+        assert config.instructions == dedupe.system_prompt
+        expected = dedupe.build_prompt({"findings": str(cwd / "findings.md"), "cwd": str(cwd)})
+        assert sent == [expected]

@@ -11,10 +11,16 @@ from typer.testing import CliRunner
 
 import squadron.pipeline.steps.loop  # noqa: F401 — trigger LoopStepType registration
 from squadron.cli.app import app
-from squadron.pipeline.executor import ExecutionStatus, execute_pipeline
+from squadron.pipeline.executor import ExecutionStatus, StepResult, execute_pipeline
 from squadron.pipeline.failure_kind import FAILURE_KIND_KEY, FailureKind
 from squadron.pipeline.models import ActionResult, PipelineDefinition, StepConfig
-from squadron.pipeline.run_outcome import run_outcome
+from squadron.pipeline.parent_conflict import ParentConflictPause
+from squadron.pipeline.run_outcome import (
+    CheckpointKind,
+    checkpoint_kind,
+    run_outcome,
+    usage_limit_resets_at,
+)
 from squadron.pipeline.run_wait import WaitOutcome
 from squadron.pipeline.state import StateManager
 from squadron.pipeline.steps import register_step_type
@@ -148,7 +154,36 @@ async def test_a_failed_run_reports_kind_step_and_message(tmp_path: Path) -> Non
     doc = run_outcome(run_id, WaitOutcome.FAILED, sm.load(run_id))
 
     assert doc["status"] == ExecutionStatus.FAILED.value and doc["checkpoint"] is None
-    assert doc["failure"] == {"kind": "cost_cap", "step": "implement", "message": "cost cap crossed"}
+    assert doc["failure"] == {
+        "kind": "cost_cap",
+        "step": "implement",
+        "message": "cost cap crossed",
+        "agent_text": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_failed_artifact_check_reports_the_agents_text(tmp_path: Path) -> None:
+    """failure.agent_text is the agent's final text, separate from the message."""
+    from squadron.pipeline.failure_kind import AGENT_TEXT_KEY
+
+    missing = ActionResult(
+        success=False,
+        action_type="work",
+        outputs={},
+        error='no artifact; agent\'s final text: "I gave up."',
+        metadata={FAILURE_KIND_KEY: FailureKind.ARTIFACT_MISSING.value, AGENT_TEXT_KEY: "I gave up."},
+    )
+    sm, run_id = await _run(tmp_path, _single("design", "work"), {"work": _action([missing])})
+
+    doc = run_outcome(run_id, WaitOutcome.FAILED, sm.load(run_id))
+
+    assert doc["failure"] == {
+        "kind": "artifact_missing",
+        "step": "design",
+        "message": 'no artifact; agent\'s final text: "I gave up."',
+        "agent_text": "I gave up.",
+    }
 
 
 def test_an_unreadable_run_carries_only_its_id_and_outcome() -> None:
@@ -256,9 +291,12 @@ async def test_a_usage_limit_pause_reports_kind_and_reset_time(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_an_agent_question_pause_reports_kind_and_question(tmp_path: Path) -> None:
-    """Issue 249: an agent that ended on a question pauses the step and surfaces the question."""
-    from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY
+@pytest.mark.parametrize("kind", [FailureKind.AGENT_QUESTION, FailureKind.UNFINISHED_TASKS])
+async def test_an_agent_question_pause_reports_kind_and_question(
+    tmp_path: Path, kind: FailureKind
+) -> None:
+    """#249, #406: an agent that stopped short pauses the step and surfaces its final text."""
+    from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY, AGENT_REPLY_KEY
 
     asked = ActionResult(
         success=False,
@@ -266,8 +304,9 @@ async def test_an_agent_question_pause_reports_kind_and_question(tmp_path: Path)
         outputs={},
         error="agent wrote no design artifact",
         metadata={
-            FAILURE_KIND_KEY: FailureKind.AGENT_QUESTION.value,
+            FAILURE_KIND_KEY: kind.value,
             AGENT_QUESTION_KEY: "Which option do you want?",
+            AGENT_REPLY_KEY: "Option A or option B.\nWhich option do you want?",
         },
     )
     sm, run_id = await _run(tmp_path, _single("design", "work"), {"work": _action([asked])})
@@ -279,4 +318,127 @@ async def test_an_agent_question_pause_reports_kind_and_question(tmp_path: Path)
     assert isinstance(checkpoint, dict)
     assert checkpoint["kind"] == "agent_question"
     assert checkpoint["question"] == "Which option do you want?"
+    assert checkpoint["reply"] == "Option A or option B.\nWhich option do you want?"
     assert checkpoint["resets_at"] is None
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_a_parent_conflict_pause_reports_its_own_question_review_and_round(
+    tmp_path: Path, exhausted: bool
+) -> None:
+    """The record wins over action results, and over ``loop_exhausted`` (slice 438 D5)."""
+    definition = _loop_definition()
+    sm = StateManager(runs_dir=tmp_path / "runs")
+    run_id = sm.init_run("outcome", {})
+    sm.record_step_completed(
+        run_id,
+        StepResult(
+            step_name="revise-code",
+            step_type="loop",
+            status=ExecutionStatus.PAUSED,
+            action_results=[_review("FAIL")] if exhausted else [],
+            iteration=2,
+            exhausted=exhausted,
+            parent_conflict=ParentConflictPause(
+                question="Which wins?", review_file="paused.md", resume_round=2, verdict="FAIL"
+            ),
+        ),
+    )
+
+    checkpoint = run_outcome(run_id, WaitOutcome.PAUSED, sm.load(run_id), lambda _: definition)[
+        "checkpoint"
+    ]
+
+    assert isinstance(checkpoint, dict)
+    assert checkpoint["kind"] == "parent_conflict"
+    assert (checkpoint["question"], checkpoint["review_file"]) == ("Which wins?", "paused.md")
+    assert (checkpoint["round"], checkpoint["max_rounds"]) == (2, 2)
+    assert checkpoint["verdict"] == "FAIL"
+
+
+def test_a_pause_with_no_conflict_record_and_no_markers_is_other(tmp_path: Path) -> None:
+    sm = StateManager(runs_dir=tmp_path / "runs")
+    run_id = sm.init_run("outcome", {})
+    sm.record_step_completed(
+        run_id,
+        StepResult(
+            step_name="design", step_type="phase", status=ExecutionStatus.PAUSED, action_results=[]
+        ),
+    )
+
+    checkpoint = run_outcome(run_id, WaitOutcome.PAUSED, sm.load(run_id))["checkpoint"]
+
+    assert isinstance(checkpoint, dict)
+    assert (checkpoint["kind"], checkpoint["question"], checkpoint["review_file"]) == (
+        "other",
+        None,
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_kind_of_an_exhausted_loop(tmp_path: Path) -> None:
+    sm, run_id = await _run(tmp_path, _loop_definition(), {"review": _action([_review("FAIL")] * 2)})
+
+    assert checkpoint_kind(sm.load(run_id)) is CheckpointKind.LOOP_EXHAUSTED
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_kind_of_a_writers_question(tmp_path: Path) -> None:
+    from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY
+
+    asked = ActionResult(
+        success=False,
+        action_type="work",
+        outputs={},
+        error="agent stopped on a question",
+        metadata={
+            FAILURE_KIND_KEY: FailureKind.AGENT_QUESTION.value,
+            AGENT_QUESTION_KEY: "Which option?",
+        },
+    )
+    sm, run_id = await _run(tmp_path, _single("implement", "work"), {"work": _action([asked])})
+
+    assert checkpoint_kind(sm.load(run_id)) is CheckpointKind.AGENT_QUESTION
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_kind_of_a_hand_off(tmp_path: Path) -> None:
+    blocked = ActionResult(
+        success=False, action_type="work", outputs={}, error="BLOCKED: x", awaits_human=True
+    )
+    sm, run_id = await _run(tmp_path, _single("implement", "work"), {"work": _action([blocked])})
+
+    assert checkpoint_kind(sm.load(run_id)) is CheckpointKind.AWAITS_HUMAN
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_kind_and_reset_time_of_a_completed_run_are_none(tmp_path: Path) -> None:
+    done = ActionResult(success=True, action_type="work", outputs={})
+    sm, run_id = await _run(tmp_path, _single("implement", "work"), {"work": _action([done])})
+    state = sm.load(run_id)
+
+    assert state.status == ExecutionStatus.COMPLETED.value
+    assert checkpoint_kind(state) is None
+    assert usage_limit_resets_at(state) is None
+
+
+@pytest.mark.asyncio
+async def test_usage_limit_reset_time_comes_from_the_state(tmp_path: Path) -> None:
+    from squadron.pipeline.failure_kind import USAGE_LIMIT_RESETS_AT_KEY
+
+    limited = ActionResult(
+        success=False,
+        action_type="work",
+        outputs={},
+        error="usage limit reached",
+        metadata={
+            FAILURE_KIND_KEY: FailureKind.USAGE_LIMIT.value,
+            USAGE_LIMIT_RESETS_AT_KEY: 1792547400,
+        },
+    )
+    sm, run_id = await _run(tmp_path, _single("implement", "work"), {"work": _action([limited])})
+    state = sm.load(run_id)
+
+    assert checkpoint_kind(state) is CheckpointKind.USAGE_LIMIT
+    assert usage_limit_resets_at(state) == "2026-10-21T01:50:00+00:00"

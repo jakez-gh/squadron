@@ -39,9 +39,13 @@ def user_config_path() -> Path:
     return _config_dir() / "config.toml"
 
 
+#: The project-level config file, at the repository root.
+PROJECT_CONFIG_FILE = ".squadron.toml"
+
+
 def project_config_path(cwd: str = ".") -> Path:
     """Return the project-level config file path."""
-    return Path(cwd).resolve() / ".squadron.toml"
+    return Path(cwd).resolve() / PROJECT_CONFIG_FILE
 
 
 def _read_toml(path: Path) -> dict[str, object]:
@@ -117,9 +121,11 @@ def get_typed_config(key: str, type_: type[bool], cwd: str = ".") -> bool: ...
 def get_typed_config(key: str, type_: type[int], cwd: str = ".") -> int: ...
 @overload
 def get_typed_config(key: str, type_: type[float], cwd: str = ".") -> float: ...
+@overload
+def get_typed_config(key: str, type_: type[str], cwd: str = ".") -> str: ...
 def get_typed_config(
-    key: str, type_: type[bool] | type[int] | type[float], cwd: str = "."
-) -> bool | int | float:
+    key: str, type_: type[bool] | type[int] | type[float] | type[str], cwd: str = "."
+) -> bool | int | float | str:
     """Get a single config value, validated against ``type_``.
 
     Raises ``ValueError`` on a type mismatch so both core and CLI callers
@@ -128,6 +134,10 @@ def get_typed_config(
     raise metrology-specific error types.
     """
     value = get_config(key, cwd=cwd)
+    if type_ is str:
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be a string, got {value!r}")
+        return value
     # bool before int: bool is a subclass of int.
     if type_ is bool:
         if not isinstance(value, bool):
@@ -142,11 +152,23 @@ def get_typed_config(
     return float(value)
 
 
+def check_positive_int(key: str, value: object) -> int:
+    """*value* as the integer ``> 0`` config *key* requires; ``ValueError`` naming *key* if not."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{key} must be a positive integer, got {value!r}")
+    return value
+
+
 def get_positive_int_config(key: str, cwd: str = ".") -> int:
     """Get an integer config value that must be ``> 0``; raise ``ValueError`` naming *key*."""
-    value = get_typed_config(key, int, cwd=cwd)
-    if value <= 0:
-        raise ValueError(f"{key} must be a positive integer, got {value!r}")
+    return check_positive_int(key, get_typed_config(key, int, cwd=cwd))
+
+
+def get_open_unit_interval_config(key: str, cwd: str = ".") -> float:
+    """Get a float config value that must be in ``(0, 1)``; raise ``ValueError`` naming *key*."""
+    value = get_typed_config(key, float, cwd=cwd)
+    if not 0 < value < 1:
+        raise ValueError(f"{key} must be greater than 0 and less than 1, got {value!r}")
     return value
 
 

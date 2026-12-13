@@ -13,7 +13,7 @@ from squadron.core.models import AgentConfig, AgentState, Effort, Message, Messa
 from squadron.core.usage import TokenUsage
 from squadron.data import data_dir
 from squadron.providers.codex.agent import CodexAgent
-from squadron.providers.errors import ProviderError
+from squadron.providers.errors import ProviderError, ProviderTimeoutError
 from squadron.review.templates import load_template
 from squadron.tools.builtin import READ_FILE_NAME, WRITE_FILE_NAME, WRITE_TOOL_NAMES
 from squadron.tools.cf_tools import CF_SET_PHASE_NAME
@@ -107,6 +107,21 @@ class TestClientLifecycle:
         assert kwargs["approval_mode"] is ApprovalMode.deny_all
         assert kwargs["model"] == "gpt-5.3-codex"
         assert kwargs["cwd"] == "/tmp/test-project"
+
+    def test_thread_is_ephemeral_by_default(self, agent: CodexAgent, fake_sdk: FakeSdk) -> None:
+        # A saved thread shows up in the Codex and ChatGPT desktop sidebars: one per call.
+        _send(agent, "hi")
+        assert fake_sdk.client.thread_start.call_args.kwargs["ephemeral"] is True
+
+    def test_thread_is_saved_when_configured(self, agent: CodexAgent, fake_sdk: FakeSdk) -> None:
+        from squadron.config.manager import get_typed_config
+
+        def config(key: str, type_: type) -> object:
+            return True if key == "codex.persist_threads" else get_typed_config(key, type_)
+
+        with patch(_CONFIG, side_effect=config):
+            _send(agent, "hi")
+        assert fake_sdk.client.thread_start.call_args.kwargs["ephemeral"] is False
 
     def test_base_instructions_absent_when_unset(self, agent: CodexAgent, fake_sdk: FakeSdk) -> None:
         _send(agent, "hi")
@@ -252,7 +267,7 @@ class TestTurnResultChecks:
                 await agent.shutdown()
 
         with patch(_CONFIG, return_value=0):
-            with pytest.raises(ProviderError, match="Codex turn timed out after 0 s"):
+            with pytest.raises(ProviderTimeoutError, match="Codex turn timed out after 0 s"):
                 asyncio.run(run())
         fake_sdk.turn.interrupt.assert_awaited_once()
         fake_sdk.client.close.assert_awaited_once()
@@ -268,7 +283,7 @@ class TestTurnResultChecks:
         fake_sdk.turn.run.side_effect = hang
         fake_sdk.turn.interrupt.side_effect = RuntimeError("runtime gone")
         with patch(_CONFIG, return_value=0), caplog.at_level(logging.WARNING):
-            with pytest.raises(ProviderError, match="Codex turn timed out after 0 s"):
+            with pytest.raises(ProviderTimeoutError, match="Codex turn timed out after 0 s"):
                 _send(agent, "hi")
         assert "interrupt after timeout did not complete" in caplog.text
 

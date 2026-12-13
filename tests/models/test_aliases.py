@@ -73,6 +73,32 @@ def test_resolve_luna() -> None:
     assert profile == "openai-oauth"
 
 
+def test_resolve_terra() -> None:
+    """terra resolves to gpt-6.1-terra on openai-oauth profile."""
+    assert resolve_model_alias("terra") == ("gpt-6.1-terra", "openai-oauth")
+
+
+@pytest.mark.parametrize(
+    ("alias", "model_id"),
+    [
+        ("hy4", "tencent/hy4"),
+        ("hy4-flash", "tencent/hy4-flash"),
+        ("minimax31-flash", "minimax/minimax-m3.1-flash"),
+    ],
+)
+def test_resolve_cheap_openrouter_builtins(alias: str, model_id: str) -> None:
+    """The Tencent and MiniMax flash aliases ship in the packaged set."""
+    assert alias in load_builtin_aliases()
+    assert resolve_model_alias(alias) == (model_id, "openrouter")
+
+
+def test_sol_r_ships_as_openrouter_fallback_for_sol() -> None:
+    """sol-r reaches the same model as sol through OpenRouter, priced the same."""
+    builtins = load_builtin_aliases()
+    assert resolve_model_alias("sol-r") == ("openai/gpt-6.1-sol", "openrouter")
+    assert builtins["sol-r"].get("pricing") == builtins["sol"].get("pricing")
+
+
 # ---------------------------------------------------------------------------
 # User alias overrides
 # ---------------------------------------------------------------------------
@@ -287,8 +313,22 @@ def test_effort_is_none_when_unset_or_unknown(tmp_path: Path) -> None:
         assert model_effort(None) is None
 
 
-def test_no_builtin_alias_sets_effort() -> None:
-    assert all("effort" not in alias for alias in load_builtin_aliases().values())
+# The only built-in aliases that pin an effort. Every other built-in leaves it
+# unset so the backend default applies; a new fixed-effort alias is added here.
+FIXED_EFFORT_BUILTINS = {
+    "haiku-xhigh": "xhigh",
+    "sonnet-high": "high",
+    "opus-high": "high",
+    "fable-medium": "medium",
+    "neon-medium": "medium",
+}
+
+
+def test_only_fixed_effort_builtins_set_effort() -> None:
+    with_effort = {
+        name: alias["effort"] for name, alias in load_builtin_aliases().items() if "effort" in alias
+    }
+    assert with_effort == FIXED_EFFORT_BUILTINS
 
 
 # ---------------------------------------------------------------------------
@@ -342,3 +382,19 @@ def test_require_known_model_omits_suggestion_without_close_match(glm_alias: Non
         require_known_model("zzzzzzzzzzzzzzzz", profile_source=False)
     assert excinfo.value.close_matches == []
     assert "did you mean" not in str(excinfo.value)
+
+
+# OpenRouter counts max_tokens against the context window (input + max_tokens must fit) and
+# against the key's affordable credit. A cap near a 1M window fails any prompt over ~100k
+# tokens with HTTP 400 (seen on glm53 in the review-recall benchmark). Half the largest
+# window we use leaves room for input on every packaged model.
+OUTPUT_CAP_CEILING = 524_288
+
+
+def test_builtin_output_caps_leave_room_for_input() -> None:
+    too_large = {
+        name: alias["max_output_tokens"]
+        for name, alias in load_builtin_aliases().items()
+        if alias.get("max_output_tokens", 0) > OUTPUT_CAP_CEILING
+    }
+    assert too_large == {}

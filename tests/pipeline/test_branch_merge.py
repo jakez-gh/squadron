@@ -31,7 +31,13 @@ TASK_FILE = "105-tasks.batch-foo.md"
 def _cf() -> MagicMock:
     client = MagicMock()
     client.list_slices.return_value = [
-        SliceEntry(index=SLICE, name="Batch Foo", design_file=DESIGN_FILE, status="in_progress")
+        SliceEntry(
+            index=SLICE,
+            name="Batch Foo",
+            design_file=DESIGN_FILE,
+            status="in_progress",
+            retroactive=False,
+        )
     ]
     client.list_tasks.return_value = [TaskEntry(index=SLICE, files=[TASK_FILE])]
     client.get_project.return_value = ProjectInfo(
@@ -97,6 +103,33 @@ def test_clean_merge_ends_on_the_target_with_a_merge_commit(slice_repo: Path) ->
     parents = run_test_git(slice_repo, "log", "-1", "--format=%p").split()
     assert len(parents) == 2  # --no-ff: a real merge commit
     assert run_test_git(slice_repo, "branch", "--list", BRANCH).strip() == BRANCH
+
+
+def test_merge_commit_names_the_issues_the_design_closes(slice_repo: Path) -> None:
+    design = slice_repo / DESIGN_FILE
+    design.parent.mkdir(parents=True, exist_ok=True)
+    design.write_text("# Batch Foo\n\nCloses `ecorkran/squadron#44` and #40.\n")
+    run_test_git(slice_repo, "add", "-A")
+    run_test_git(slice_repo, "commit", "-q", "-m", "design")
+
+    _merge(slice_repo)
+
+    assert run_test_git(slice_repo, "log", "-1", "--format=%B").strip() == (
+        "merge: slice 105 — Batch Foo\n\nCloses ecorkran/squadron#44\nCloses #40"
+    )
+
+
+def test_missing_design_file_merges_with_the_plain_subject_and_warns(
+    slice_repo: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="squadron.pipeline.branch_ops"):
+        result = _merge(slice_repo)
+
+    assert result.outcome is MergeOutcome.MERGED
+    assert run_test_git(slice_repo, "log", "-1", "--format=%B").strip() == (
+        "merge: slice 105 — Batch Foo"
+    )
+    assert any("closing refs" in r.getMessage() for r in caplog.records)
 
 
 def test_already_merged_succeeds_without_a_new_commit(slice_repo: Path) -> None:
@@ -244,7 +277,8 @@ def test_a_refusal_without_a_conflict_is_an_item_failure_with_gits_text(slice_re
     )
 
     with patch(
-        "squadron.pipeline.branch_ops.run_git", side_effect=_fake_git(**{"merge --no-ff": refusal})
+        "squadron.pipeline.branch_ops.run_git_write",
+        side_effect=_fake_git(**{"merge --no-ff": refusal}),
     ):
         with pytest.raises(MergeFailedError, match="untracked working tree files") as excinfo:
             _merge(slice_repo)
@@ -305,7 +339,7 @@ def test_checkout_timeout_with_an_unverifiable_state_raises_state_unknown(
 
 def test_merge_timeout_with_a_clean_target_is_an_item_failure(slice_repo: Path) -> None:
     with patch(
-        "squadron.pipeline.branch_ops.run_git", side_effect=_fake_git(**{"merge --no-ff": None})
+        "squadron.pipeline.branch_ops.run_git_write", side_effect=_fake_git(**{"merge --no-ff": None})
     ):
         with pytest.raises(MergeFailedError, match="git timed out"):
             _merge(slice_repo)
@@ -320,7 +354,10 @@ def test_merge_timeout_with_an_unverifiable_state_raises_state_unknown(
         return None if args[0] == "status" else real_run_git(args, cwd=cwd)
 
     with (
-        patch("squadron.pipeline.branch_ops.run_git", side_effect=_fake_git(**{"merge --no-ff": None})),
+        patch(
+            "squadron.pipeline.branch_ops.run_git_write",
+            side_effect=_fake_git(**{"merge --no-ff": None}),
+        ),
         patch("squadron.pipeline.git_ops.run_git", side_effect=status_hangs),
         caplog.at_level(logging.ERROR, logger="squadron.pipeline.git_ops"),
     ):

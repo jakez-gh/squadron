@@ -45,7 +45,14 @@ class TestLoadPipelineBuiltIn:
         )
         assert isinstance(defn, PipelineDefinition)
         assert defn.name == "p456"
-        assert len(defn.steps) == 15
+        assert len(defn.steps) == 13
+
+    def test_review_pipeline_defaults_to_the_p6_code_reviewer(self) -> None:
+        """The standalone code review runs the reviewer P6's code review runs."""
+        nowhere = Path("/nonexistent")
+        review = load_pipeline("review", project_dir=nowhere, user_dir=nowhere)
+        p6 = load_pipeline("P6", project_dir=nowhere, user_dir=nowhere)
+        assert review.params["model"] == p6.params["review-model"]
 
     def test_unknown_name_raises(self) -> None:
         with pytest.raises(FileNotFoundError, match="no-such-pipeline"):
@@ -299,7 +306,7 @@ class TestIdentityIsFileName:
 
 
 class TestValidatePipelineSummaryStep:
-    """validate_pipeline() propagates SummaryStepType.validate() errors."""
+    """validate_pipeline(cwd=".") propagates SummaryStepType.validate() errors."""
 
     def _make_pipeline(self, step_cfg: dict[str, object]) -> PipelineDefinition:
         from squadron.pipeline.models import PipelineDefinition, StepConfig
@@ -315,7 +322,7 @@ class TestValidatePipelineSummaryStep:
         from squadron.pipeline.loader import validate_pipeline
 
         defn = self._make_pipeline({"template": "minimal-sdk", "emit": ["banana"]})
-        errors = validate_pipeline(defn)
+        errors = validate_pipeline(defn, cwd=".")
         fields = [e.field for e in errors]
         assert "emit" in fields
 
@@ -323,14 +330,14 @@ class TestValidatePipelineSummaryStep:
         from squadron.pipeline.loader import validate_pipeline
 
         defn = self._make_pipeline({"template": "minimal-sdk"})
-        errors = validate_pipeline(defn)
+        errors = validate_pipeline(defn, cwd=".")
         assert errors == []
 
     def test_rotate_emit_validates_clean(self) -> None:
         from squadron.pipeline.loader import validate_pipeline
 
         defn = self._make_pipeline({"template": "minimal-sdk", "emit": ["rotate"]})
-        errors = validate_pipeline(defn)
+        errors = validate_pipeline(defn, cwd=".")
         assert errors == []
 
 
@@ -356,7 +363,7 @@ class TestValidatePipelineAllowedTools:
         from squadron.pipeline.loader import validate_pipeline
 
         defn = self._make_pipeline({"prompt": "hi", "allowed_tools": ["read_fil"]})
-        errors = validate_pipeline(defn)
+        errors = validate_pipeline(defn, cwd=".")
         assert errors
         assert any(e.field == "allowed_tools" and "read_fil" in e.message for e in errors)
 
@@ -364,7 +371,7 @@ class TestValidatePipelineAllowedTools:
         from squadron.pipeline.loader import validate_pipeline
 
         defn = self._make_pipeline({"prompt": "hi", "allowed_tools": ["read_file"]})
-        assert validate_pipeline(defn) == []
+        assert validate_pipeline(defn, cwd=".") == []
 
 
 class TestPipelineInfoParams:
@@ -469,3 +476,109 @@ class TestShadowing:
 
         assert by_name["dual"].source is PipelineSource.PROJECT
         assert by_name["dual"].shadows is PipelineSource.USER
+
+    def test_every_hidden_level_is_kept_nearest_first(self, tmp_path: Path) -> None:
+        user, proj = tmp_path / "user", tmp_path / "proj"
+        _write_pipeline_yaml(user, "p4")
+        _write_pipeline_yaml(proj, "p4")
+
+        by_name = {p.name: p for p in discover_pipelines(project_dir=proj, user_dir=user)}
+
+        assert [h.source for h in by_name["p4"].hidden] == [
+            PipelineSource.USER,
+            PipelineSource.BUILT_IN,
+        ]
+        assert by_name["p4"].shadows is PipelineSource.USER
+
+    def test_a_pipeline_that_hides_nothing_has_no_hidden_levels(self, tmp_path: Path) -> None:
+        user = tmp_path / "user"
+        _write_pipeline_yaml(user, "only-mine")
+
+        by_name = {
+            p.name: p for p in discover_pipelines(project_dir=Path("/nonexistent"), user_dir=user)
+        }
+
+        assert by_name["only-mine"].hidden == ()
+
+
+# ---------------------------------------------------------------------------
+# #276: an override that lacks a step type the built-in has warns when it loads
+# ---------------------------------------------------------------------------
+
+
+def _override_without_steps(directory: Path, builtin_name: str, drop_step_type: str) -> None:
+    """Copy built-in *builtin_name* into *directory* minus every step of *drop_step_type*."""
+    raw = yaml.safe_load((data_dir() / "pipelines" / f"{builtin_name.upper()}.yaml").read_text())
+    raw["steps"] = [s for s in raw["steps"] if drop_step_type not in s]
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{builtin_name}.yaml").write_text(yaml.safe_dump(raw))
+
+
+def test_override_missing_a_builtin_step_type_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    user = tmp_path / "user"
+    _override_without_steps(user, "p5", "summary")
+
+    with caplog.at_level("WARNING"):
+        load_pipeline("p5", project_dir=tmp_path / "none", user_dir=user)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("summary" in w and str(user / "p5.yaml") in w for w in warnings)
+
+
+def test_builtin_and_complete_override_do_not_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "p5.yaml").write_text((data_dir() / "pipelines" / "P5.yaml").read_text())
+
+    with caplog.at_level("WARNING"):
+        load_pipeline("p5", project_dir=tmp_path / "none", user_dir=tmp_path / "empty")
+        load_pipeline("p5", project_dir=tmp_path / "none", user_dir=user)
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+# ---------------------------------------------------------------------------
+# Slice 434 D2 — a literal review model name may be a recipe
+# ---------------------------------------------------------------------------
+
+
+class TestValidateReviewModel:
+    def _review(self, model: str) -> PipelineDefinition:
+        from squadron.pipeline.models import StepConfig
+
+        step = StepConfig(step_type="review", name="r", config={"template": "code", "model": model})
+        return PipelineDefinition(name="test", description="test", params={}, steps=[step])
+
+    def test_shipped_recipe_passes(self) -> None:
+        from squadron.pipeline.loader import validate_pipeline
+
+        assert validate_pipeline(self._review("haiku-sol-luna"), cwd=".") == []
+
+    def test_alias_still_passes(self) -> None:
+        from squadron.pipeline.loader import validate_pipeline
+
+        assert validate_pipeline(self._review("haiku-xhigh"), cwd=".") == []
+
+    def test_recipe_member_is_checked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from squadron.pipeline.loader import validate_pipeline
+        from squadron.recipes.recipe_search import PROJECT_RECIPES_DIR
+
+        recipes = tmp_path / PROJECT_RECIPES_DIR
+        recipes.mkdir(parents=True)
+        (recipes / "ghosted.yaml").write_text(
+            "name: ghosted\nreviewers: [haiku-xhigh, no-such-member]\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(tmp_path)
+        errors = validate_pipeline(self._review("ghosted"), cwd=".")
+        assert [e.field for e in errors] == ["steps[r].model"]
+        assert "no-such-member" in errors[0].message
+
+    def test_unknown_name_fails_listing_recipes(self) -> None:
+        from squadron.pipeline.loader import validate_pipeline
+
+        errors = validate_pipeline(self._review("no-such-name"), cwd=".")
+        assert len(errors) == 1 and "Known recipes:" in errors[0].message

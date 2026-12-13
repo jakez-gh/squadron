@@ -1,6 +1,7 @@
 ---
 name: git-rules
 description: Git workflow conventions including commit message format, branch naming, PR process, and merge strategy. Use when committing, creating branches, or preparing pull requests.
+steps: [design, tasks, implement, dispatch]
 alwaysApply: true
 ---
 
@@ -44,7 +45,6 @@ Before starting work:
 4. if the expected slice branch does not exist, create it from the target: `git checkout -b {branch-name} {target}`
 5. if the branch already exists, switch to it: `git checkout {branch-name}`
 6. never start work from another unit's branch unless explicitly instructed
-7. if in doubt, STOP and ask the Project Manager
 
 **Merging (Phase 7 only, after code review passes):**
 Phase 6 ends with the work committed on the slice branch. Do not merge or push at the end of implementation, and never write a merge or push as a task, sub-item, or Success Criteria in a task file. Merge the slice branch into the target only during Phase 7 (Slice Integration), after the slice's code review has passed:

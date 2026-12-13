@@ -7,9 +7,15 @@ from squadron.pipeline.models import StepConfig, ValidationError
 from squadron.pipeline.steps import StepTypeName, register_step_type
 from squadron.pipeline.steps.utils import validate_allowed_tools
 
+_KNOWN_KEYS = frozenset({"template", "model", "slice", "judge", "allowed_tools", "checkpoint"})
+
 
 class ReviewStepType:
     """Step type that expands to a review action and optional checkpoint."""
+
+    @property
+    def known_keys(self) -> frozenset[str]:
+        return _KNOWN_KEYS
 
     @property
     def step_type(self) -> str:
@@ -57,15 +63,26 @@ class ReviewStepType:
 
         return errors
 
+    def needs_context_forge(self, config: StepConfig) -> bool:
+        """Only a review of a slice reads Context Forge (slice 429 D4).
+
+        The slice is this step's own ``slice`` config, never a pipeline param: a review
+        with none reviews a diff or files and needs no project, so it runs in a
+        repository that is not a cf project. ``sq run`` checks cf before the first step.
+        """
+        return "slice" in config.config
+
     def expand(self, config: StepConfig) -> list[tuple[str, dict[str, object]]]:
         cfg = config.config
 
+        # ``slice`` is always written, ``None`` when the step has none: the action's params
+        # are the pipeline's merged under its config, so an absent key would let a pipeline
+        # ``slice`` param reach a review that is not about a slice (slice 429 D4).
         review_dict: dict[str, object] = {
             "template": cfg["template"],
             "model": cfg.get("model"),
+            "slice": cfg.get("slice"),
         }
-        if "slice" in cfg:
-            review_dict["slice"] = cfg["slice"]
         if "judge" in cfg:
             review_dict["judge"] = cfg["judge"]
         if "allowed_tools" in cfg:

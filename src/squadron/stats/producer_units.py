@@ -16,6 +16,7 @@ from squadron.pipeline.executor import ExecutionStatus
 from squadron.pipeline.loop_config import LoopCondition
 from squadron.pipeline.state import RunState, StepState
 from squadron.pipeline.steps import StepTypeName
+from squadron.pipeline.usage_capture import action_effort_sent
 from squadron.stats.usage_report import (
     LLM_ACTION_TYPES,
     action_usage_row,
@@ -61,6 +62,7 @@ class ExcludedCounts:
     partial_loop_runs: int = 0  # runs stopped or resumed inside a loop (D3)
     without_dispatch: int = 0  # phase steps that ran no dispatch (artifact kept, skipped)
     paused: int = 0  # phase steps paused at a checkpoint: the outcome is not decided yet
+    replay_runs: int = 0  # `sq replay` experiments: reported by `sq replay`, not as observed (#229)
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,9 @@ def extract_units(states: list[RunState]) -> UnitExtraction:
         steps = state.completed_steps
         if not any(step.step_type in PHASE_TYPES for step in steps):
             continue  # not a producer run: its loops and each steps are someone else's
+        if state.replay:
+            excluded.replay_runs += 1
+            continue
         excluded.each_steps += sum(step.step_type == StepTypeName.EACH for step in steps)
         excluded.orphan_loops += _orphan_loops(steps)
         if is_partial_loop(state):
@@ -105,16 +110,16 @@ def _orphan_loops(steps: list[StepState]) -> int:
 
 def _unit(state: RunState, steps: list[StepState], position: int) -> ProducerUnit | None:
     step = steps[position]
-    dispatch = _first_action(step, ActionType.DISPATCH)
+    dispatch = first_action(step, ActionType.DISPATCH)
     if dispatch is None:
         return None
     usage = action_usage_row(state.run_id, step.step_name, dispatch).record
-    review = _first_action(step, ActionType.REVIEW)
-    metadata = _metadata(dispatch)
+    review = first_action(step, ActionType.REVIEW)
+    metadata = action_metadata(dispatch)
     key = ProducerKey(
         model=_text(metadata.get("model")) or _text(metadata.get("requested_model")),
         profile=_text(metadata.get("profile")),
-        effort=None if usage is None else usage.effort,
+        effort=effort_sent_value(metadata, usage),
         reviewer=None if review is None else _reviewer(review),
     )
     return ProducerUnit(
@@ -140,17 +145,31 @@ def _loop_after(steps: list[StepState], position: int) -> StepState | None:
 def _reviewer(review: Mapping[str, object]) -> str | None:
     """The configured reviewer model. The mechanical task gate reports itself as ``model``;
     ``requested_model`` is the reviewer the run asked for, which also drives the loop."""
-    metadata = _metadata(review)
+    metadata = action_metadata(review)
     return _text(metadata.get("requested_model")) or _text(metadata.get("model"))
 
 
-def _first_action(step: StepState, action_type: ActionType) -> Mapping[str, object] | None:
+def first_action(step: StepState | None, action_type: ActionType) -> Mapping[str, object] | None:
+    """The step's first action of *action_type*, ``None`` when there is none (or no step)."""
+    if step is None:
+        return None
     return next((a for a in step.action_results if a.get("action_type") == action_type), None)
 
 
-def _metadata(action: Mapping[str, object]) -> Mapping[str, object]:
-    raw = action.get("metadata")
+def action_metadata(action: Mapping[str, object] | None) -> Mapping[str, object]:
+    """The action's ``metadata`` mapping, empty when it has none (or there is no action)."""
+    raw = None if action is None else action.get("metadata")
     return cast("Mapping[str, object]", raw) if isinstance(raw, Mapping) else {}
+
+
+def effort_sent_value(metadata: Mapping[str, object], usage: UsageRecord | None) -> str | None:
+    """The effort a dispatch sent, as stored text: its stamp, else its usage record (420 D5).
+
+    Reading the stamp first keeps a run that failed before telemetry in the config row
+    that sent it, instead of the "not sent" row.
+    """
+    effort = action_effort_sent(metadata, usage)
+    return None if effort is None else effort.value
 
 
 def _text(value: object) -> str | None:

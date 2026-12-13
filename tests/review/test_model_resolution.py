@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from squadron.cli.app import app
 from squadron.cli.commands.review import (
+    _code_review_model,  # pyright: ignore[reportPrivateUsage]
     _resolve_model,  # pyright: ignore[reportPrivateUsage]
 )
 from squadron.models.aliases import resolve_model_alias
@@ -81,6 +82,30 @@ class TestResolveModel:
     def test_no_template_falls_through(self) -> None:
         with patch("squadron.cli.commands.review.get_config", return_value=None):
             assert _resolve_model(None) is None
+
+
+class TestCodeReviewModel:
+    """``sq review code``: flag → config → the line-pass recipe where it can run."""
+
+    def test_no_flag_and_no_config_gives_the_line_pass_recipe(self) -> None:
+        with patch("squadron.cli.commands.review.get_config", return_value=None):
+            assert _code_review_model(None, recipe_can_run=True) == "haiku-line-pass"
+
+    def test_flag_wins(self) -> None:
+        with patch("squadron.cli.commands.review.get_config", return_value=None):
+            assert _code_review_model("opus", recipe_can_run=True) == "opus"
+
+    @pytest.mark.parametrize("key", ["default_model_code", "default_model"])
+    def test_config_wins(self, key: str) -> None:
+        with patch(
+            "squadron.cli.commands.review.get_config",
+            side_effect=lambda name: "sonnet" if name == key else None,
+        ):
+            assert _code_review_model(None, recipe_can_run=True) == "sonnet"
+
+    def test_where_the_recipe_cannot_run_the_template_model_is_left_to_decide(self) -> None:
+        with patch("squadron.cli.commands.review.get_config", return_value=None):
+            assert _code_review_model(None, recipe_can_run=False) is None
 
 
 class TestModelCLIFlag:
@@ -158,7 +183,7 @@ class TestModelCLIFlag:
         input_doc, against_doc = doc_files
         with patch(
             "squadron.cli.commands.review.get_config",
-            side_effect=lambda key: "minimax" if key == "default_model" else None,
+            side_effect=lambda key: "minimax31-flash" if key == "default_model" else None,
         ):
             result = cli_runner.invoke(
                 app,
@@ -166,11 +191,11 @@ class TestModelCLIFlag:
             )
         assert result.exit_code == 0
         call_kwargs = mock_run_review.call_args.kwargs
-        # "minimax" alias should resolve to full model ID, not bare "minimax".
+        # "minimax31-flash" alias should resolve to full model ID, not bare "minimax31-flash".
         # Read the expected target from the registry so retargeting the alias
         # to a newer model does not break this test.
-        expected_model, _ = resolve_model_alias("minimax")
+        expected_model, _ = resolve_model_alias("minimax31-flash")
         assert call_kwargs["model"] == expected_model
-        assert call_kwargs["model"] != "minimax"
+        assert call_kwargs["model"] != "minimax31-flash"
         # Profile should be inferred from alias
         assert call_kwargs["profile"] == "openrouter"

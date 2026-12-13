@@ -8,6 +8,7 @@ from typing import cast
 from squadron.pipeline.actions.checkpoint import CheckpointTrigger
 from squadron.pipeline.commit_plan import REVIEW_TEMPLATE_PARAM, SUBJECT_PARAM, CommitSubject
 from squadron.pipeline.models import StepConfig, ValidationError
+from squadron.pipeline.producer_only import config_without_keys
 from squadron.pipeline.steps import StepTypeName, register_step_type
 from squadron.pipeline.steps.utils import validate_allowed_tools
 
@@ -40,6 +41,23 @@ KEEP_CHECK_PARAM = "keep_check"
 ARTIFACT_KIND_PARAM = "artifact_kind"
 #: The phase's StepTypeName, which picks the project rules its dispatch gets (slice 935).
 RULES_STEP_PARAM = "rules_step"
+
+_KNOWN_KEYS = frozenset(
+    {
+        "phase",
+        "review",
+        "checkpoint",
+        "model",
+        "plan",
+        "slice",
+        "pre_emption_fragment",
+        "allowed_tools",
+        EXISTING_PARAM,
+    }
+)
+
+# The keys a producer-only run removes: the step's embedded review and its checkpoint.
+_PRODUCER_ONLY_DROPPED_KEYS = ("review", "checkpoint")
 
 _KEEP_CHECK: dict[str, KeepCheck] = {
     StepTypeName.DESIGN: KeepCheck.ARTIFACT,
@@ -78,6 +96,10 @@ class PhaseStepType:
     @property
     def step_type(self) -> str:
         return self._phase_name
+
+    @property
+    def known_keys(self) -> frozenset[str]:
+        return _KNOWN_KEYS
 
     @property
     def expected_artifact_kind(self) -> ArtifactKind | None:
@@ -205,6 +227,10 @@ class PhaseStepType:
     def _existing_error(self, message: str) -> ValidationError:
         return ValidationError(field=EXISTING_PARAM, message=message, action_type=self._phase_name)
 
+    def needs_context_forge(self, config: StepConfig) -> bool:
+        """Treated as needing Context Forge: sq run checks it before the first step."""
+        return True
+
     def expand(self, config: StepConfig) -> list[tuple[str, dict[str, object]]]:
         cfg = config.config
         phase = cfg["phase"]
@@ -250,6 +276,9 @@ class PhaseStepType:
             ("dispatch", dispatch_config),
         ]
         if not initiative_scoped:
+            # An implement step must not start on a design with pending PM decisions (#240).
+            if self._phase_name == StepTypeName.IMPLEMENT:
+                actions.insert(0, ("cf-op", {"operation": "check_decisions", "slice": slice_ref}))
             actions.insert(0, ("cf-op", {"operation": "set_slice", "slice": slice_ref}))
         if "plan" in cfg:
             actions.insert(0, ("cf-op", {"operation": "set_arch", "plan": cfg["plan"]}))
@@ -283,6 +312,14 @@ class PhaseStepType:
         actions.append(("commit", commit_config))
 
         return actions
+
+    def producer_only_config(self, config: StepConfig) -> StepConfig:
+        """The config without its embedded review and checkpoint (slice 424 D2).
+
+        The expansion adds review, checkpoint and the commit's review template only
+        when ``review`` is set, so dropping these two keys is the whole change.
+        """
+        return config_without_keys(config, _PRODUCER_ONLY_DROPPED_KEYS)
 
 
 def _review_template(review: object) -> str | None:

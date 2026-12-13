@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,8 +20,17 @@ from pydantic import ValidationError as PydanticValidationError
 from squadron.data import data_dir
 from squadron.pipeline.actions.gate import policy_contract
 from squadron.pipeline.branch_rules import implement_branch_errors
+from squadron.pipeline.dispatch_keys import REPLY_FROM_KEY
+from squadron.pipeline.loop_config import PARENT_CONFLICT_KEY
 from squadron.pipeline.models import PipelineDefinition, StepConfig, ValidationError
 from squadron.pipeline.schema import PipelineSchema
+from squadron.pipeline.steps import StepTypeName
+from squadron.recipes.model_ref import (
+    AliasRef,
+    ReviewModelError,
+    resolve_review_model_ref,
+)
+from squadron.recipes.recipe_search import production_recipe_dirs
 
 _logger = logging.getLogger(__name__)
 
@@ -90,8 +100,13 @@ class PipelineInfo:
     path: Path
     # Declared params in declaration order: name -> default, or "required" (174).
     params: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
-    # The source of the same-named pipeline this one hides, if any (slice 940 D1).
-    shadows: PipelineSource | None = None
+    # Every same-named pipeline this one hides, nearest first (slice 940 D1, #283).
+    hidden: tuple[PipelineInfo, ...] = ()
+
+    @property
+    def shadows(self) -> PipelineSource | None:
+        """The source of the pipeline this one directly hides, if any."""
+        return self.hidden[0].source if self.hidden else None
 
 
 @dataclass(frozen=True)
@@ -162,7 +177,34 @@ def load_pipeline(
     source_file = pipeline_file_path(name_or_path)
     if source_file is not None:
         return _load_yaml(source_file)
-    return _load_yaml(resolve_pipeline(name_or_path, project_dir=project_dir, user_dir=user_dir).path)
+    location = resolve_pipeline(name_or_path, project_dir=project_dir, user_dir=user_dir)
+    definition = _load_yaml(location.path)
+    _warn_on_missing_builtin_steps(location, definition)
+    return definition
+
+
+def _warn_on_missing_builtin_steps(location: PipelineLocation, definition: PipelineDefinition) -> None:
+    """Warn when an override of a built-in pipeline lacks a step type the built-in has (#276).
+
+    An override written before a step existed silently skips it, so say which step
+    types are missing and whose file it is.
+    """
+    if location.source is PipelineSource.BUILT_IN:
+        return
+    builtin_path = _find_by_identity(_BUILTIN_DIR, location.name)
+    if builtin_path is None:
+        return
+    missing = {s.step_type for s in _load_yaml(builtin_path).steps} - {
+        s.step_type for s in definition.steps
+    }
+    if missing:
+        _logger.warning(
+            "pipeline %s (%s) overrides the built-in and lacks its %s step(s); "
+            "compare it with the built-in and add them",
+            location.name,
+            location.path,
+            ", ".join(sorted(missing)),
+        )
 
 
 def resolve_pipeline(
@@ -238,14 +280,14 @@ def discover_pipelines(
                     raw = yaml.safe_load(f)
                 schema = PipelineSchema.model_validate(raw)
                 pipeline_name = pipeline_identity(yaml_path)
-                hidden = found.get(pipeline_name)
+                previous = found.get(pipeline_name)
                 found[pipeline_name] = PipelineInfo(
                     name=pipeline_name,
                     description=schema.description,
                     source=source,
                     path=yaml_path,
                     params=dict(schema.params),
-                    shadows=hidden.source if hidden is not None else None,
+                    hidden=(previous, *previous.hidden) if previous is not None else (),
                 )
             except (OSError, yaml.YAMLError, PydanticValidationError):
                 # Narrowed to: unreadable file, malformed YAML, or a document
@@ -257,16 +299,107 @@ def discover_pipelines(
     return sorted(found.values(), key=lambda p: p.name)
 
 
+# Step types that once existed; a pipeline still using one gets told what to do.
+_REMOVED_STEP_TYPES: dict[str, str] = {
+    "squash": "The 'squash' step was removed in 0.24.12; delete it from this pipeline file.",
+}
+
+
+def unknown_key_errors(steps: Sequence[StepConfig]) -> list[ValidationError]:
+    """One error per config key a step's type does not read (slice 949 D7, D8).
+
+    Keys the executor reads on any step (``EXECUTOR_STEP_KEYS``) are accepted. Container
+    bodies are walked through ``inner_steps``; a step of an unregistered type is already
+    an error elsewhere and is not inspected.
+    """
+    from squadron.pipeline.steps import bootstrap_step_types, get_step_type, list_step_types
+    from squadron.pipeline.steps.protocol import EXECUTOR_STEP_KEYS
+
+    bootstrap_step_types()
+    registered = list_step_types()
+    errors: list[ValidationError] = []
+    for step in steps:
+        if step.step_type not in registered:
+            continue
+        step_impl = get_step_type(step.step_type)
+        for key in sorted(set(step.config) - step_impl.known_keys - EXECUTOR_STEP_KEYS):
+            errors.append(
+                ValidationError(
+                    field=f"steps[{step.name}].{key}",
+                    message=(
+                        f"unknown key '{key}'; {step.step_type} accepts {sorted(step_impl.known_keys)}"
+                    ),
+                    action_type=step.step_type,
+                )
+            )
+        errors.extend(unknown_key_errors(_body_steps(step_impl, step)))
+    return errors
+
+
+def _body_steps(step_impl: object, step: StepConfig) -> list[StepConfig]:
+    """The steps a container step runs as its body; empty for a leaf step.
+
+    Same shape of test classification.py uses for ``inner_steps``: only container types
+    define ``body_steps``. It is separate from ``inner_steps`` because fan_out's
+    ``inner_steps`` is a synthetic classification step, not the step its branches run.
+    """
+    body_steps_fn = getattr(step_impl, "body_steps", None)
+    return body_steps_fn(step) if body_steps_fn is not None else []
+
+
+def parent_conflict_key_errors(
+    steps: Sequence[StepConfig], *, nested: bool = False
+) -> list[ValidationError]:
+    """``on_parent_conflict`` anywhere but a top-level ``loop:`` step (slice 438 D4).
+
+    A sub-field loop runs no check. A loop inside an ``each`` or ``fan_out`` body would
+    lose its pause record and its ruling, because the container builds its own result.
+    """
+    from squadron.pipeline.steps import bootstrap_step_types, get_step_type, list_step_types
+
+    bootstrap_step_types()
+    registered = list_step_types()
+    needs_top_level = f"'{PARENT_CONFLICT_KEY}' needs a top-level 'loop:' step"
+    errors: list[ValidationError] = []
+    for step in steps:
+        loop_raw = step.config.get("loop")
+        is_loop = step.step_type == StepTypeName.LOOP
+        if not is_loop and isinstance(loop_raw, dict) and PARENT_CONFLICT_KEY in loop_raw:
+            errors.append(
+                ValidationError(
+                    field=f"steps[{step.name}].loop.{PARENT_CONFLICT_KEY}",
+                    message=f"{needs_top_level}; step '{step.name}' uses the 'loop:' sub-field",
+                    action_type=step.step_type,
+                )
+            )
+        if is_loop and nested and PARENT_CONFLICT_KEY in step.config:
+            errors.append(
+                ValidationError(
+                    field=f"steps[{step.name}].{PARENT_CONFLICT_KEY}",
+                    message=f"{needs_top_level}; loop step '{step.name}' is inside another step",
+                    action_type=step.step_type,
+                )
+            )
+        if step.step_type in registered:
+            body = _body_steps(get_step_type(step.step_type), step)
+            errors.extend(parent_conflict_key_errors(body, nested=True))
+    return errors
+
+
 def validate_pipeline(
     definition: PipelineDefinition,
+    *,
+    strict: bool = False,
+    cwd: str,
 ) -> list[ValidationError]:
     """Semantic validation of a pipeline definition.
 
     Checks beyond structural schema validation:
     - Step types are registered in the step type registry
-    - Model aliases resolve
+    - Model aliases resolve; a review model may be a recipe found under ``cwd``
     - Review template names exist
     - Param placeholders in step configs reference declared params
+    - With ``strict``, no step carries a key its step type does not read
     """
     from squadron.models.aliases import resolve_model_alias
     from squadron.pipeline.control_params import reserved_param_error
@@ -296,6 +429,7 @@ def validate_pipeline(
                 ValidationError(field=f"params.{key}", message=reserved, action_type="pipeline")
             )
     prior_step_names: set[str] = set()
+    prior_step_types: dict[str, str] = {}
 
     # Validate pipeline-level model alias
     if definition.model is not None:
@@ -304,12 +438,10 @@ def validate_pipeline(
     for step in definition.steps:
         # Check step type is registered
         if step.step_type not in registered:
+            removed = _REMOVED_STEP_TYPES.get(step.step_type)
+            message = removed or f"Unknown step type '{step.step_type}'. Registered: {registered}"
             errors.append(
-                ValidationError(
-                    field="step_type",
-                    message=(f"Unknown step type '{step.step_type}'. Registered: {registered}"),
-                    action_type=step.step_type,
-                )
+                ValidationError(field="step_type", message=message, action_type=step.step_type)
             )
         else:
             # Delegate to step type's own validate()
@@ -319,12 +451,18 @@ def validate_pipeline(
         # Validate step-level model alias
         model_val = step.config.get("model")
         if isinstance(model_val, str):
-            _validate_model_alias(
-                model_val,
-                f"steps[{step.name}].model",
-                errors,
-                resolve_model_alias,
-            )
+            if step.step_type == StepTypeName.REVIEW:
+                _validate_review_model(model_val, f"steps[{step.name}].model", errors, cwd)
+            else:
+                _validate_model_alias(
+                    model_val,
+                    f"steps[{step.name}].model",
+                    errors,
+                    resolve_model_alias,
+                )
+        review_model = _review_dict_model(step)
+        if review_model is not None:
+            _validate_review_model(review_model, f"steps[{step.name}].review.model", errors, cwd)
 
         # Validate review template references
         _validate_review_template(step, errors, get_template)
@@ -335,9 +473,19 @@ def validate_pipeline(
         # Validate gate judge_from/review_from name real prior steps (F005)
         _validate_gate_references(step, prior_step_names, errors)
 
+        # Validate reply_from names an earlier top-level dispatch step (slice 949 D3)
+        _validate_reply_references(step, prior_step_types, errors)
+
         prior_step_names.add(step.name)
+        prior_step_types[step.name] = step.step_type
 
     errors.extend(implement_branch_errors(definition.steps))
+    errors.extend(parent_conflict_key_errors(definition.steps))
+    if strict:
+        from squadron.pipeline.isolation_validation import no_tools_isolation_errors
+
+        errors.extend(unknown_key_errors(definition.steps))
+        errors.extend(no_tools_isolation_errors(definition))
     return errors
 
 
@@ -361,6 +509,40 @@ def _validate_model_alias(
                 action_type="pipeline",
             )
         )
+
+
+def _review_dict_model(step: StepConfig) -> str | None:
+    """The ``model`` of a step's ``review: {template, model}`` block, if it names one."""
+    review_val = step.config.get("review")
+    if not isinstance(review_val, dict):
+        return None
+    model: object = cast(dict[str, Any], review_val).get("model")
+    return model if isinstance(model, str) else None
+
+
+def _validate_review_model(name: str, field: str, errors: list[ValidationError], cwd: str) -> None:
+    """A review model name may be an alias or a recipe (slice 434, D2). Skip placeholders.
+
+    An alias keeps the alias check; a recipe has its member aliases checked. The template
+    and profile refusals run at the pre-run classification, where the step is resolved.
+    """
+    if "{" in name:
+        return
+    try:
+        ref = resolve_review_model_ref(
+            name,
+            profile_source=False,
+            search_dirs=production_recipe_dirs(Path(cwd)),
+            template=None,
+            has_diff=False,
+            explicit_profile=None,
+            no_tools=False,
+        )
+    except ReviewModelError as exc:
+        errors.append(ValidationError(field=field, message=str(exc), action_type="pipeline"))
+        return
+    if isinstance(ref, AliasRef):
+        _validate_model_alias(name, field, errors, None)
 
 
 def _validate_review_template(
@@ -437,6 +619,61 @@ def _validate_gate_references(
                     action_type=step.step_type,
                 )
             )
+
+
+def _validate_reply_references(
+    step: StepConfig,
+    prior_step_types: dict[str, str],
+    errors: list[ValidationError],
+) -> None:
+    """Check ``reply_from`` names an earlier top-level dispatch step, and is not nested (D3).
+
+    Like the gate check, this is cross-step, so it lives here where every step is in scope.
+    A ``{param}`` value is skipped. Container bodies are walked only to reject a nested
+    ``reply_from``: three different key schemes apply inside loop, each and fan_out
+    bodies, so the hand-off is top-level only.
+    """
+    from squadron.pipeline.steps import StepTypeName
+
+    reply_from = step.config.get(REPLY_FROM_KEY)
+    if isinstance(reply_from, str) and "{" not in reply_from:
+        referenced_type = prior_step_types.get(reply_from)
+        if referenced_type is None:
+            message = f"'{REPLY_FROM_KEY}' names '{reply_from}', which is not an earlier step"
+        elif referenced_type != StepTypeName.DISPATCH:
+            message = (
+                f"'{REPLY_FROM_KEY}' names '{reply_from}', a {referenced_type} step; "
+                "it must be a dispatch step"
+            )
+        else:
+            message = ""
+        if message:
+            errors.append(
+                ValidationError(
+                    field=f"steps[{step.name}].{REPLY_FROM_KEY}",
+                    message=message,
+                    action_type=step.step_type,
+                )
+            )
+    _reject_nested_reply_from(step, errors)
+
+
+def _reject_nested_reply_from(step: StepConfig, errors: list[ValidationError]) -> None:
+    """Report every ``reply_from`` inside *step*'s container body, at any depth."""
+    from squadron.pipeline.steps import get_step_type, list_step_types
+
+    if step.step_type not in list_step_types():
+        return
+    for inner in _body_steps(get_step_type(step.step_type), step):
+        if REPLY_FROM_KEY in inner.config:
+            errors.append(
+                ValidationError(
+                    field=f"steps[{inner.name}].{REPLY_FROM_KEY}",
+                    message=f"'{REPLY_FROM_KEY}' is supported on top-level steps only",
+                    action_type=inner.step_type,
+                )
+            )
+        _reject_nested_reply_from(inner, errors)
 
 
 def _validate_param_placeholders(

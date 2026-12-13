@@ -76,7 +76,7 @@ async def test_an_undesigned_slice_is_rejected(project: Project) -> None:
 
     def without_401_design(*args: object) -> list[SliceEntry]:
         return [
-            SliceEntry(e.index, e.name, None, e.status) if e.index == 401 else e
+            SliceEntry(e.index, e.name, None, e.status, retroactive=False) if e.index == 401 else e
             for e in original(*args)
         ]
 
@@ -119,6 +119,21 @@ async def test_a_dependency_still_open_on_the_target_flags_without_running(
         "dependency 401 not complete",
         "retry",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_needs_no_implemented_dependencies_runs_the_item(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Planning sources (tasks-plan, slices-plan) skip the dependency check (#298)."""
+    from squadron.pipeline import item_resume
+
+    monkeypatch.setattr(item_resume, "source_needs_implemented_dependencies", lambda _: False)
+    body = AsyncMock()
+
+    await _resume(project, "402", body)
+
+    body.assert_awaited_once()
 
 
 @pytest.mark.asyncio

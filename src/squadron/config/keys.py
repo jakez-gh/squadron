@@ -18,8 +18,52 @@ class ConfigKey:
 # Keys read through squadron.config.manager.get_positive_int_config (slice 174 D1).
 FOREGROUND_IDLE_TIMEOUT_KEY = "pipeline.foreground_idle_timeout_s"
 RUN_HEARTBEAT_INTERVAL_KEY = "pipeline.run_heartbeat_interval_s"
+CF_CLI_TIMEOUT_KEY = "cf.cli_timeout_s"
+CODEX_PERSIST_THREADS_KEY = "codex.persist_threads"
+BENCHMARK_AUTH_PROBE_TIMEOUT_KEY = "benchmark.auth_probe_timeout_s"
+BENCHMARK_INSTALL_TIMEOUT_KEY = "benchmark.install_timeout_s"
+BENCHMARK_SUITE_TIMEOUT_KEY = "benchmark.suite_timeout_s"
+# Slice 429 D9: the public-case image pull and the dataset row export.
+BENCHMARK_PUBLIC_PULL_TIMEOUT_KEY = "benchmark.public_pull_timeout_s"
+# Slice 434 D3, D5: a recipe review stage still running after this many seconds logs one
+# WARNING naming it; the call is not stopped. Read with get_positive_int_config.
+REVIEW_RECIPE_STAGE_SLOW_KEY = "review.recipe_stage_slow_s"
+# #354: wall-clock cap on one review provider call (each turn); past it the call ends as
+# ProviderTimeoutError. Read with get_positive_int_config.
+REVIEW_CALL_TIMEOUT_KEY = "review.call_timeout_s"
+BENCHMARK_PLANNED_SAMPLES_KEY = "benchmark.planned_samples"
+# Slice 425 D7, D8: the benchmark grading review. The first two have no default and
+# read as unset (None) until configured; `grade` refuses naming each one.
+BENCHMARK_GRADING_REVIEW_MODEL_KEY = "benchmark.grading_review_model"
+BENCHMARK_REVIEW_TIMEOUT_KEY = "benchmark.review_timeout_s"
+# Read by `sq benchmark grade` through GradeServices.read_config (get_config for the repo),
+# then held to REVIEW_FLOOR_RUNS_MINIMUM by benchmark.grading_config.check_review_floor_runs.
+BENCHMARK_REVIEW_FLOOR_RUNS_KEY = "benchmark.review_floor_runs"
+# A noise floor is a min and a max over runs, so it needs at least two.
+REVIEW_FLOOR_RUNS_MINIMUM = 2
+# Slice 426 D12, D14: the slice-case diff judge. The alias has no default and reads as
+# unset (None) until configured; `judge` refuses naming it. The limit is read through
+# get_positive_int_config.
+BENCHMARK_JUDGE_MODEL_KEY = "benchmark.judge_model"
+# Slice 430 D1, D7: the bound on recall's local-repo git calls (read through
+# get_positive_int_config).
+BENCHMARK_RECALL_FETCH_TIMEOUT_KEY = "benchmark.recall_fetch_timeout_s"
+BENCHMARK_JUDGE_MAX_PROMPT_CHARS_KEY = "benchmark.judge_max_prompt_chars"
+METROLOGY_JUDGE_TIMEOUT_KEY = "metrology.judge_timeout_s"
 # Read by pipeline.run_spend.read_cost_cap (slice 947 D3); unset means no cap.
 COST_CAP_KEY = "pipeline.max_cost_usd"
+# Read by pipeline.pause_hook.start_pause_command (#302); unset means no command.
+ON_PAUSE_COMMAND_KEY = "pipeline.on_pause_command"
+# Slice 951 D5: the summary template a rotation renders; read with get_typed_config.
+COMPACT_TEMPLATE_KEY = "compact.template"
+# Slice 951 D2, D9: the dispatch context lines, read by pipeline.context_ceiling.ContextLimits.
+# The two token keys go through get_positive_int_config, the share through
+# get_open_unit_interval_config.
+CONTEXT_ROTATE_TOKENS_KEY = "pipeline.context_rotate_tokens"
+CONTEXT_CEILING_TOKENS_KEY = "pipeline.context_ceiling_tokens"
+CONTEXT_WARN_SHARE_KEY = "pipeline.context_warn_share"
+# Read by pipeline.emit.clipboard_enabled and `sq _summary-instructions --clipboard` (#380).
+SUMMARY_CLIPBOARD_KEY = "summary.clipboard"
 
 CONFIG_KEYS: dict[str, ConfigKey] = {
     "cwd": ConfigKey(
@@ -82,8 +126,8 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
         default=None,
         description="Default rules directory for auto-detected language rules",
     ),
-    "compact.template": ConfigKey(
-        name="compact.template",
+    COMPACT_TEMPLATE_KEY: ConfigKey(
+        name=COMPACT_TEMPLATE_KEY,
         type_=str,
         default="minimal",
         description=(
@@ -99,6 +143,16 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
         description=(
             "Literal compaction instructions for summary and compaction commands. "
             "If set, overrides compact.template. Param substitution still applies."
+        ),
+    ),
+    SUMMARY_CLIPBOARD_KEY: ConfigKey(
+        name=SUMMARY_CLIPBOARD_KEY,
+        type_=bool,
+        default=False,
+        description=(
+            "Copy summaries to the system clipboard: the built-in pipelines' summary "
+            "steps (their `clipboard-optional` emit) and `/sq:summary`. Off by default; "
+            "a `clipboard` emit in your own pipeline copies either way."
         ),
     ),
     "pipeline.auto_memory": ConfigKey(
@@ -121,6 +175,16 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "same whoever starts it. Reviews always load project settings only."
         ),
     ),
+    "pipeline.claude_settings": ConfigKey(
+        name="pipeline.claude_settings",
+        type_=str,
+        default="",
+        description=(
+            "Claude Code settings as inline JSON, passed like `claude --settings` to "
+            "pipeline sessions and pipeline dispatch on SDK models. Empty passes none. "
+            "Benchmark sandboxes set it to confine the producer to its sandbox."
+        ),
+    ),
     "pipeline.background_idle_timeout_s": ConfigKey(
         name="pipeline.background_idle_timeout_s",
         type_=int,
@@ -131,6 +195,28 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "shell that runs longer than this is stopped. After that, they are stopped "
             "and the dispatch returns what it has. Foreground turns use "
             "pipeline.foreground_idle_timeout_s."
+        ),
+    ),
+    "pipeline.git_write_timeout_s": ConfigKey(
+        name="pipeline.git_write_timeout_s",
+        type_=int,
+        default=600,
+        description=(
+            "Seconds a pipeline commit or merge may take, the repository's hooks "
+            "included. Other git calls are bounded at 30 seconds."
+        ),
+    ),
+    ON_PAUSE_COMMAND_KEY: ConfigKey(
+        name=ON_PAUSE_COMMAND_KEY,
+        type_=str,
+        default=None,
+        description=(
+            "Command started when an `sq run` ends paused, for any checkpoint kind; it "
+            "receives the run id as its last argument and runs in the run's directory. "
+            "Started detached after run state is saved and the run lock is released, so it "
+            "may resume the run at once. `sq run` never waits for it; if it cannot start, "
+            "one warning is logged and the run is unchanged. Split like a shell line but "
+            "run without a shell. Skip it for one run with --no-pause-hook. Unset means none."
         ),
     ),
     COST_CAP_KEY: ConfigKey(
@@ -144,6 +230,34 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "of a fan_out step). A resumed run counts from $0. Actions that report no cost "
             "are not counted; an action whose usage record is unreadable fails the run, "
             "since the tally can't be trusted. Must be positive."
+        ),
+    ),
+    CONTEXT_ROTATE_TOKENS_KEY: ConfigKey(
+        name=CONTEXT_ROTATE_TOKENS_KEY,
+        type_=int,
+        default=200_000,
+        description=(
+            "Context tokens past which a pipeline dispatch's session rotates at the "
+            "agent's next commit: the session is summarised and the step continues in a "
+            "fresh one. Must be positive and no higher than pipeline.context_ceiling_tokens."
+        ),
+    ),
+    CONTEXT_CEILING_TOKENS_KEY: ConfigKey(
+        name=CONTEXT_CEILING_TOKENS_KEY,
+        type_=int,
+        default=500_000,
+        description=(
+            "Context tokens at which a pipeline dispatch's session rotates at its next "
+            "tool call, commit or not, so the window never fills. Must be positive."
+        ),
+    ),
+    CONTEXT_WARN_SHARE_KEY: ConfigKey(
+        name=CONTEXT_WARN_SHARE_KEY,
+        type_=float,
+        default=0.8,
+        description=(
+            "Share of the model's context window past which a pipeline dispatch logs one "
+            "warning per connection. Must be greater than 0 and less than 1."
         ),
     ),
     FOREGROUND_IDLE_TIMEOUT_KEY: ConfigKey(
@@ -165,6 +279,27 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "A run is listed as stale after ten missed intervals; must be positive."
         ),
     ),
+    REVIEW_CALL_TIMEOUT_KEY: ConfigKey(
+        name=REVIEW_CALL_TIMEOUT_KEY,
+        type_=int,
+        default=3600,
+        description=(
+            "Wall-clock cap in seconds on one review provider call (each turn, recovery "
+            "turn included). A call still running then is stopped and the review fails "
+            "with a timeout error. Agentic reviews are legitimately slow, so keep it "
+            "generous; must be positive."
+        ),
+    ),
+    REVIEW_RECIPE_STAGE_SLOW_KEY: ConfigKey(
+        name=REVIEW_RECIPE_STAGE_SLOW_KEY,
+        type_=int,
+        default=1800,
+        description=(
+            "Seconds after which a recipe review stage still running logs one slow-stage "
+            "WARNING naming the recipe, stage and alias. The call is not stopped; must "
+            "be positive."
+        ),
+    ),
     "review.max_file_size_bytes": ConfigKey(
         name="review.max_file_size_bytes",
         type_=int,
@@ -174,6 +309,16 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "directly. Content beyond this is truncated with a marker."
         ),
     ),
+    "review.inject_conventions": ConfigKey(
+        name="review.inject_conventions",
+        type_=bool,
+        default=False,
+        description=(
+            "Put the project's conventions file (AGENTS.md, else CLAUDE.md) whole into "
+            "every review prompt. Off by default: reviewers get the rule files marked "
+            "`steps: [review]` (the guide's and the project's) instead."
+        ),
+    ),
     "review.max_total_injection_bytes": ConfigKey(
         name="review.max_total_injection_bytes",
         type_=int,
@@ -181,6 +326,33 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
         description=(
             "Total injection cap (bytes) across all files/diff content for "
             "providers that can't read files directly."
+        ),
+    ),
+    "review.max_unseen_diff_fraction": ConfigKey(
+        name="review.max_unseen_diff_fraction",
+        type_=float,
+        default=0.5,
+        description=(
+            "A code review PASS is capped at CONCERNS when more than this fraction "
+            "(0 to 1) of the diff never reached the model, whatever tool calls it made."
+        ),
+    ),
+    "review.large_diff_chars": ConfigKey(
+        name="review.large_diff_chars",
+        type_=int,
+        default=100_000,
+        description=(
+            "Diff size (characters) from which a code review PASS needs at least "
+            "review.min_tool_calls_large_diff successful tool calls, if tools were offered."
+        ),
+    ),
+    "review.min_tool_calls_large_diff": ConfigKey(
+        name="review.min_tool_calls_large_diff",
+        type_=int,
+        default=3,
+        description=(
+            "Successful tool calls a code review PASS needs on a diff of "
+            "review.large_diff_chars or more; fewer caps the PASS at CONCERNS."
         ),
     ),
     "project_rules.max_chars": ConfigKey(
@@ -346,8 +518,8 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "which on a large fanned-out repo are legitimately slow."
         ),
     ),
-    "metrology.judge_timeout_s": ConfigKey(
-        name="metrology.judge_timeout_s",
+    METROLOGY_JUDGE_TIMEOUT_KEY: ConfigKey(
+        name=METROLOGY_JUDGE_TIMEOUT_KEY,
         type_=int,
         default=600,
         description=(
@@ -470,6 +642,125 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "covering spawn, initialize, and the tool call together."
         ),
     ),
+    CF_CLI_TIMEOUT_KEY: ConfigKey(
+        name=CF_CLI_TIMEOUT_KEY,
+        type_=int,
+        default=300,
+        description=(
+            "Wall-clock cap in seconds on each cf CLI call made by sq onboard "
+            "(detect, init, project list, config set, prompt get). A call that "
+            "exceeds it fails with an error naming the command."
+        ),
+    ),
+    BENCHMARK_AUTH_PROBE_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_AUTH_PROBE_TIMEOUT_KEY,
+        type_=int,
+        default=120,
+        description=(
+            "Wall-clock cap in seconds on each sq benchmark auth-check probe "
+            "(one model call in a scrubbed environment). A probe that exceeds "
+            "it is recorded as a no with reason 'timed out'."
+        ),
+    ),
+    BENCHMARK_INSTALL_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_INSTALL_TIMEOUT_KEY,
+        type_=int,
+        default=900,
+        description=(
+            "Wall-clock cap in seconds on installing a benchmark sandbox's "
+            "dependencies from its lockfile (uv sync --locked). Exceeding it fails "
+            "environment resolution with reason install_timeout."
+        ),
+    ),
+    BENCHMARK_SUITE_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_SUITE_TIMEOUT_KEY,
+        type_=int,
+        default=1800,
+        description=(
+            "Wall-clock cap in seconds on one benchmark suite run (pytest in the "
+            "sandbox). A run that exceeds it returns the results reported so far, "
+            "with every unreported node marked not_run."
+        ),
+    ),
+    BENCHMARK_PUBLIC_PULL_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_PUBLIC_PULL_TIMEOUT_KEY,
+        type_=int,
+        default=3600,
+        description=(
+            "Wall-clock cap in seconds on each public-case image pull and on the "
+            "dataset row export. A pull or export that exceeds it fails naming the "
+            "image or the dataset."
+        ),
+    ),
+    BENCHMARK_PLANNED_SAMPLES_KEY: ConfigKey(
+        name=BENCHMARK_PLANNED_SAMPLES_KEY,
+        type_=int,
+        default=3,
+        description=(
+            "Samples per case (k) the benchmark plans to run per config; "
+            "'sq benchmark run' uses it when --samples is not given."
+        ),
+    ),
+    BENCHMARK_GRADING_REVIEW_MODEL_KEY: ConfigKey(
+        name=BENCHMARK_GRADING_REVIEW_MODEL_KEY,
+        type_=str,
+        default=None,
+        description=(
+            "Model alias for the fixed code review that 'sq benchmark grade' runs on "
+            "every graded diff. No default: grading refuses until an alias is set "
+            "here or passed as --review-model."
+        ),
+    ),
+    BENCHMARK_REVIEW_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_REVIEW_TIMEOUT_KEY,
+        type_=float,
+        default=None,
+        description=(
+            "Wall-clock cap in seconds, a positive number, on one grading review "
+            "call. No default: grading refuses until it is set."
+        ),
+    ),
+    BENCHMARK_RECALL_FETCH_TIMEOUT_KEY: ConfigKey(
+        name=BENCHMARK_RECALL_FETCH_TIMEOUT_KEY,
+        type_=int,
+        default=120,
+        description=(
+            "Wall-clock cap in seconds on each local-repo git call of sq benchmark "
+            "recall: the git show that derives bug locations at cases add, and the "
+            "rev-list, fetch and rev-parse that give the review sandbox its ancestry "
+            "back to base. Independent of the sandbox's own fixed bound."
+        ),
+    ),
+    BENCHMARK_REVIEW_FLOOR_RUNS_KEY: ConfigKey(
+        name=BENCHMARK_REVIEW_FLOOR_RUNS_KEY,
+        type_=int,
+        default=3,
+        description=(
+            "How many times each case's reference diff is reviewed to measure the "
+            "grading review's noise floor. At least 2: a floor never comes from "
+            "fewer runs."
+        ),
+    ),
+    BENCHMARK_JUDGE_MODEL_KEY: ConfigKey(
+        name=BENCHMARK_JUDGE_MODEL_KEY,
+        type_=str,
+        default=None,
+        description=(
+            "Model alias for the pairwise judge that 'sq benchmark judge' runs over "
+            "slice-case diffs. No default: judging refuses until an alias is set "
+            "here or passed as --judge-model."
+        ),
+    ),
+    BENCHMARK_JUDGE_MAX_PROMPT_CHARS_KEY: ConfigKey(
+        name=BENCHMARK_JUDGE_MAX_PROMPT_CHARS_KEY,
+        type_=int,
+        default=400000,
+        description=(
+            "Largest judge prompt, in characters (about 100k tokens at four per token), "
+            "'sq benchmark judge' will send. A slice case whose longest pair prompt is "
+            "over it is not judged and is counted as over size; nothing is truncated."
+        ),
+    ),
     "codex.turn_timeout_s": ConfigKey(
         name="codex.turn_timeout_s",
         type_=int,
@@ -496,6 +787,16 @@ CONFIG_KEYS: dict[str, ConfigKey] = {
             "Wall-clock cap in seconds on short Codex runtime calls: runtime start "
             "plus the account lookup (sq auth status, post-login) or logout "
             "(sq auth logout), and interrupting a timed-out turn."
+        ),
+    ),
+    CODEX_PERSIST_THREADS_KEY: ConfigKey(
+        name=CODEX_PERSIST_THREADS_KEY,
+        type_=bool,
+        default=False,
+        description=(
+            "Save each Codex thread squadron starts under ~/.codex/sessions. Off, a "
+            "thread leaves no session file and no entry in the Codex or ChatGPT "
+            "desktop sidebar. Benchmark sandboxes turn it on for the leak scan."
         ),
     ),
 }

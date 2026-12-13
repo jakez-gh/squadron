@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
+from squadron.config.keys import CODEX_PERSIST_THREADS_KEY
 from squadron.config.manager import get_typed_config
 from squadron.core.models import AgentConfig, AgentState, Message, MessageType
 from squadron.core.teardown import close_best_effort
@@ -15,7 +16,7 @@ from squadron.core.usage import TokenUsage
 from squadron.logging import get_logger
 from squadron.providers.base import TURNS_KEY, USAGE_KEY, ProviderType
 from squadron.providers.codex.auth import OAuthFileStrategy
-from squadron.providers.errors import ProviderError
+from squadron.providers.errors import ProviderError, ProviderTimeoutError
 from squadron.tools.builtin import READ_TOOL_NAMES
 
 if TYPE_CHECKING:
@@ -169,7 +170,7 @@ class CodexAgent:
         except TimeoutError as exc:
             if turn is not None:
                 await self._interrupt(turn)
-            raise ProviderError(f"Codex turn timed out after {timeout_s} s") from exc
+            raise ProviderTimeoutError(f"Codex turn timed out after {timeout_s} s") from exc
         except RuntimeError as exc:
             # The SDK reports a failed turn (and a missing completion event)
             # as a bare RuntimeError carrying the runtime's error message.
@@ -235,6 +236,9 @@ class CodexAgent:
                 cwd=self._config.cwd or os.getcwd(),
                 approval_mode=ApprovalMode.deny_all,
                 base_instructions=self._config.instructions or None,
+                # A saved thread is listed in the Codex and ChatGPT desktop apps: one
+                # sidebar entry per squadron call.
+                ephemeral=not get_typed_config(CODEX_PERSIST_THREADS_KEY, bool),
             )
         except CodexError as exc:
             await self._close_client()

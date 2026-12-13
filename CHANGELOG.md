@@ -15,6 +15,459 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.10] - 20261212
+
+### Changed
+- `/sq:monitor` rules on a parent-conflict pause itself and resumes the run when the design is the document that should change. It still waits for the Project Manager when the parent would change, or when it cannot tell which document is right.
+
+## [0.25.9] - 20261211
+
+### Fixed
+- A review call that hangs no longer hangs the review, and the pipeline step and run with it. Each call is stopped after `review.call_timeout_s` seconds (default 3600) and the review fails with a timeout error, recorded like any other provider failure. A Codex turn timeout is now reported as a timeout error too (#354).
+
+## [0.25.8] - 20261211
+
+### Removed
+- The agent daemon and its commands: `sq serve`, `sq spawn`, `sq task`, `sq message`, `sq history`, `sq agents list` and `sq shutdown`, with the `/sq:spawn`, `/sq:task`, `/sq:list` and `/sq:shutdown` skills. Amoeba now covers this ground. `fastapi` and `uvicorn` are no longer installed with squadron. Run `sq install-commands` to remove the old skills from your IDE (#118).
+
+## [0.25.7] - 20261210
+
+### Fixed
+- A pipeline commit or merge no longer halts the run when the repository's hooks take over 30 seconds. They now get 10 minutes (`pipeline.git_write_timeout_s`), and `sq runs wait --json` reports why a git fault ended a run (#381).
+- Head-to-head benchmark replays can no longer reach GitHub, the judged diff leaves out archived devlogs, and `sq benchmark slice-cases sample --exclude` drops slices a sandbox cannot replay (#413).
+
+## [0.25.6] - 20261210
+
+### Added
+- A pipeline step's `allowed_tools` accepts the groups `read`, `write` and `shell` as well as tool names, and `sq tools` lists the groups and tools.
+- A revise step on an OpenAI-compatible model (such as an OpenRouter alias) now gets the file under revision and its parent documents in the prompt, since that model holds no earlier conversation. Claude and Codex prompts are unchanged.
+
+## [0.25.5] - 20261209
+
+### Added
+- `sq run <pipeline> --until STEP` runs a pipeline's top-level steps up to and including `STEP`, then stops; a resume stops at the same step.
+- `sq benchmark slice-cases build` builds slice cases from git alone, across several projects at once (`--repo` once per project), with no sandbox and no model call. It prints the reason for every slice it leaves out.
+- `sq benchmark slice-cases sample --from SET --set NAME --count N --seed S` draws a seeded sample of a case set, spread across its projects, as a new case set.
+- `sq benchmark report` on a slice benchmark prints a head-to-head report: the writers and the shipped code ranked by pairwise score with intervals, each writer against the shipped code, the effect of review, side measures with their n, and a footer with the judge, pair states, noise share and the checks below. There is no composite score. `--json` gives the same model, and `--judge-model` picks one judge when two judged.
+- `sq benchmark judge-check BENCHMARK_ID --count N --seed S` lets you read a sample of the judge's picks with its quoted reasons and mark each reason true or not and mattering or not.
+- `sq runs wait --json` gives a paused agent's whole final text as `checkpoint.reply`, beside `checkpoint.question`, which holds only its last 400 characters.
+- `sq benchmark prune-legacy` lists the stored benchmark records the new code cannot load and the records that depend on them; with `--yes` it deletes them.
+
+### Changed
+- A slice benchmark replay runs the project's own `P6` pipeline through its code-review revision loop, so the writer's result includes the review's revisions. The replay also keeps the diff from before the first review.
+- The judge compares each pair of implementations in both orders and stores the reasons for its pick with quotes from the diffs. It compares each writer with the other writers, with the shipped code, and before review with after review. It refuses to judge when it is one of the writers, and a pair too large for its prompt is recorded as over size instead of being dropped.
+- Grading records measured counts only (suite results, new tests, edits, suppressions, lint and type totals, review findings) and no longer decides pass or fail from hidden tests. The grader version is now 3, so older grades are not reused.
+- A replay whose leak scan finds something is flagged, not dropped from the benchmark.
+
+### Removed
+- Fix cases, case qualification, hidden-test grading and the fairness rule, with `sq benchmark fix-cases` and `sq benchmark yield`.
+
+### Upgrade note
+- Run `sq benchmark prune-legacy` once, then `sq benchmark prune-legacy --yes` after copying the metrology store directory aside. Records from before this release (fix cases, qualifications, older grades and what depends on them) cannot be loaded and make every store scan log a warning until they are removed. Public benchmark records are kept.
+
+## [0.25.4] - 20261208
+
+### Changed
+- The default code review (`haiku-line-pass`) merges findings that both of its reviewers raised into one, and lists those first, because they are far more likely to be real (85% matched a known bug on 50 public PRs, against 25% of findings raised once). Nothing is dropped: a merged finding carries both write-ups. `haiku-xhigh-x2` reviews use the same order and now keep the second write-up too.
+- A recipe's `dedupe` also works with two different reviewers, not only with one reviewer at `repeat: 2`.
+
+### Fixed
+- A pipeline no longer mistakes an agent's old timer for its reply. An agent could set itself a wake-up that fired during a later step; the pipeline took that answer as the step's result, reviewed and committed work that had not been done, and then stopped with "could not read the model's context window". Pipeline agents can no longer set timers.
+
+## [0.25.3] - 20261207
+
+### Changed
+- A pipeline now tells each agent it dispatches that it is running one step of a pipeline, so the agent does not start its own review, next phase or merge, and asks when it is stuck instead of ending. Steps that take files or an earlier reply as input, or that must reply in a set format, are sent their prompt unchanged.
+
+### Fixed
+- `sq benchmark public-cases import` stops with a clear error when Docker runs out of disk space, instead of rejecting every remaining candidate.
+
+## [0.25.2] - 20261203
+
+### Fixed
+- Codex calls (the `sol`, `terra` and `luna` aliases) no longer leave a saved thread behind, so reviews stop filling the Codex and ChatGPT desktop sidebars. Set `codex.persist_threads = true` to keep them.
+
+## [0.25.1] - 20261203
+
+### Changed
+- `/sq:monitor` waits in 50-minute chunks (`sq runs wait --timeout 3000`, re-waiting on exit 4), so a long pipeline step no longer outlives the session's prompt cache.
+
+## [0.25.0] - 20261202
+
+### Added
+- Public benchmark cases: `sq benchmark public-cases import --set NAME --count N --seed S [--repo OWNER/NAME]` qualifies a seeded sample of SWE-bench Verified (each image pulled, entered in a container sandbox, and its gold patch resolved by the dataset's own harness) into a case set, and `public-cases show CASE_ID` prints a case. `sq benchmark run` replays a public set under two arms, producer only and producer plus the review loop; `grade` grades each replay with the set's harness at a `$0.00` bound; `report` shows one row per config and arm, with paired comparisons and cost, and no composite score. Docker and `uv` are needed.
+- The `fix-reviewed` pipeline: the `fix` step with a built-in review, followed by a revise loop until the review passes.
+- `sq stats defects [PATHS]...` charges the lines that later fix commits changed to the model named in the `Co-Authored-By` trailer of the commit that wrote them, and reports per writer the lines written, lines fixed, and a rate per 1,000 lines over a fixed window (`--window-days`, default 30). It reads git history only: no model call and no network.
+
+### Changed
+- A standalone `review` step reads `slice` only from its own config (a pipeline `slice` param no longer reaches it) and needs cf only then; a slice-less `code` review covers the diff since the run's first head.
+- A pipeline's tasks commit now also stages the slice design when it changed, as a parent document. A tasks review's resolution often updates the design, and those edits used to be left out of the commit with a warning.
+
+## [0.24.49] - 20261201
+
+### Added
+- The commits a pipeline makes itself (`feat: implement slice N`, round commits, a fix pipeline's `fix:`) now end with a `Co-Authored-By: <model id>` line for each model dispatched since the run's previous commit, so git records which model wrote the work. The effort the dispatch sent follows in parentheses, as in `claude-sonnet-5-5 (high)`. A loop's collapsed commit keeps the `Co-Authored-By` lines of the commits it replaces, including ones the agent wrote. Commits made by `sq run --prompt-only` are not stamped: squadron dispatches no model there.
+
+## [0.24.48] - 20261201
+
+### Added
+- A slice's merge commit now lists the issues its design says it closes, one `Closes owner/repo#n` line each, so GitHub closes them when the merge is pushed (#411).
+
+### Fixed
+- `sq run --resume` and `--step-done` now run in the directory the run started in, not the shell's, and say so when they move; a recorded directory that no longer exists stops the resume (#398).
+
+## [0.24.47] - 20261201
+
+### Changed
+- Summaries are no longer copied to the clipboard by default, in built-in pipelines or `/sq:summary`; they are still saved under `~/.config/squadron/runs/summaries/`. Turn copying back on with `sq config set summary.clipboard true`, or use `/sq:summary --clipboard` for one summary. A `clipboard` emit in your own pipeline still copies (#380).
+
+### Fixed
+- `sq run --resume <id> --decision accept` records the acceptance on the review file (`pmAccepted: YYYYMMDD`, verdict unchanged) and commits it. Before, the accept lived only in run state, so `cf status` and `cf next` kept reporting the slice as review-failed. Needs Context Forge 0.19.30 or later to read the key (#404).
+- A pipeline step that Context Forge refuses (for one, `cf build` for task breakdown when the design review is missing or below threshold, cf 0.19.30) fails with cf's message and hint as plain text, not a raw JSON blob (#405).
+
+## [0.24.46] - 20261130
+
+### Fixed
+- A run no longer pauses or fails on whether the agent's text ends a line with a question mark. A phase step that wrote no artifact but left some text pauses with that text as the question; an implement step pauses when task items are still unchecked (after its continuations on the SDK path, straight away on other providers), and a finished one that ends on a question no longer pauses. Answer with `sq run --resume <id> --instructions "<answer>"` (#406).
+- `sq run --help` says `--resume` takes a failed run as well as a paused one.
+- A review's recorded verdict is never milder than its worst finding. A reviewer that tags a finding `[FAIL]` and then writes `CONCERNS` in its summary is recorded as FAIL, with `verdictSource: derived` and the reviewer's own verdict kept as `statedVerdict` (#408).
+
+## [0.24.45] - 20261130
+
+### Changed
+- `sq review pr` runs recipe reviews, so `--model haiku-line-pass` works on pull requests as it does on `sq review code`.
+
+## [0.24.44] - 20261130
+
+### Added
+- `P4`, `P45` and `P456` pause their design loop when a FAIL finding in the slice review says the design contradicts a file it was written from, such as the architecture document, and ask the Project Manager for a ruling. Answer with `sq run --resume <id> --instructions "<ruling>"`.
+
+### Changed
+- An implementer's `BLOCKED:` line pauses a run only when its reason is one of the guide's five: unauthorized spending, missing credentials or access, an unauthorized deploy, release or merge to main, an action that cannot be undone, or a scope or contract change. Anything else sends the agent back to the task instead of waiting on you, and the implement prompt now says what BLOCKED is for.
+- `/sq:monitor` clears a paused run itself and resumes it, unless the pause is an irreversible action, a release, merge or push to main, something outside this machine, or a scope or cross-slice contract change. It no longer trusts every `BLOCKED:` line.
+
+## [0.24.43] - 20261130
+
+### Changed
+- Design and tasks review loops in `P4`, `P5`, `P45`, `P456` and `P56` stop revising once the review is CONCERNS or better, then apply the remaining findings once with no further review. Set `-p document-pass-threshold=review.pass` to keep revising until PASS. Code review loops are unchanged.
+- Revise rounds resolve each review finding one of three ways: change the design, add a one-line entry to the design's Test Cases section for an edge case, or cut the scope. Slice reviews ask for a Test Cases line instead of more prose, and task reviews check every listed case has a test, so designs stop growing with each round.
+- Slice and task reviews grade an edge case as a concern only when it happens in normal use or loses or corrupts data; other edge cases are notes and do not send the loop back to revise.
+- Revise rounds act on CONCERN and FAIL findings only; a NOTE can correct a wrong fact or remove text but never adds material.
+
+## [0.24.41] - 20261129
+
+### Added
+- Recipes can run one reviewer twice (`repeat: 2`) and have a cheap model merge the findings both runs raised (`dedupe: <alias>`). Each merged finding names the other run's title and location. The shipped `haiku-xhigh-x2` runs `haiku-xhigh` twice and merges with `haiku`.
+
+### Changed
+- In `P4`, `P5`, `P45`, `P456` and `P56`, the first review of a design or task file uses the new `first-review-model` param (default `haiku-xhigh-x2`), and `review-model` now covers only the revise-loop reviews. To use one reviewer for every review, set both.
+- A recipe review runs its reviewers, and both runs of a repeated reviewer, at the same time, so `haiku-xhigh-x2` takes about as long as one `haiku-xhigh` review.
+
+## [0.24.40] - 20261129
+
+### Removed
+- `sq review resolve` and the `NNN-resolution.*` files it wrote. Nothing read them: `cf` gates on the review's own verdict. To clear a stale FAIL after fixes, run the review again.
+
+## [0.24.39] - 20261129
+
+### Added
+- Long implement steps no longer fail with "Prompt is too long". A dispatch's session is replaced with a fresh one, seeded with a summary, at the agent's next commit once its context passes `pipeline.context_rotate_tokens` (200000), or at the next tool call past `pipeline.context_ceiling_tokens` (500000), and the step continues there. Step metadata gets a `context` block (#394).
+- `sq benchmark recall run` runs recipes whose reviewers have `reviewer_options`: a `tools: false` reviewer is called with `--no-tools`, and its `rules` file is sent. `haiku-line-pass` can now be measured on your own case sets, and `sq benchmark recall report` scores it from those outputs (#393).
+- `sq benchmark run --sample N` replays only that sample index (repeatable), so a benchmark can run one sample per case first and the rest later without starting a new benchmark. `--retry-harness` together with `--case` or `--sample` now reruns only the replays those filters select and keeps the other records.
+
+### Changed
+- `sq review code` with no `--model` now reviews a diff with `haiku-line-pass`, as P6 does. `default_model_code` and `default_model` still come first. A review with no diff (`--files` alone), with `--no-tools` or with `--profile` keeps `haiku-xhigh`. Pass `--model haiku-xhigh` for the old single reviewer.
+
+### Fixed
+- Tasks reviews no longer fail a task file for each existing test it does not list by name when the file states a rule that covers that test. A test no rule covers, or one whose needed change the file forbids, is still a finding (#402).
+- The `branch: merge` step no longer squashes a slice branch into one commit before merging. The branch's commits reach the target as they were made; `git log --first-parent` still shows one line per slice.
+- `sq benchmark run` no longer marks a replay as leaked for a `gh` or `git` call that cannot read the case's answer: `gh auth status`, `gh repo view --json nameWithOwner`, `command -v gh`, a `git fetch` with no remote, or a clone of another repository. A `gh` command that reads from a repository, and git pointed at the case's own repository, still count (#376).
+
+## [0.24.38] - 20261123
+
+### Added
+- The shipped recipe `haiku-line-pass` is now the default code review of `P6`, `implement`, `implement-plan`, `P56`, `P456` and `sq run review`: a `haiku-xhigh` review plus a no-tools `haiku` line pass, where only findings in the behavior categories set the verdict. The others stay in the review file under "Not gating". Set `review-model: haiku-xhigh` for the old single reviewer.
+- `P56` and `P456` have a new param, `code-review-model`, for the code review alone. Their `review-model` now sets only the design and tasks reviews, so `-p review-model=X` no longer changes the code reviewer; pass `-p code-review-model=X` for that (#390). Recipes can now give a reviewer `tools: false` and a `rules` file, and set `keep_categories`.
+- Model alias `neon` for Google's Gemini 4 Neon (`gemini-4-neon`, Gemini API key). It runs at Google's default effort, which is high.
+- Model alias `neon-medium`: the same model at medium effort.
+
+### Changed
+- `sq run review` no longer reviews with `sonnet` by default; it uses `haiku-line-pass`, as P6 does. Pass `--param model=sonnet` to keep it.
+- A recipe's comb now keeps every finding it verifies as a true behavior defect. Before, it also dropped true findings it judged unlikely or minor, some of them critical (#389).
+
+### Removed
+- The shipped recipes are now `haiku-sol-luna` and `haiku-solr-luna`. `haiku-sol-opus`, `haiku-sol-luna-opus` and `haiku-solr-luna-opus` are no longer shipped: their `opus-high` comb dropped real findings (#389). A pipeline or `sq review --model` that names one now fails before the run starts; switch to one of the two new names.
+
+### Fixed
+- A code review in a revise loop now sees that round's fix. Before, it was given the committed diff, which was one round behind, so a fixed finding was raised again. `sq review code <slice>` on a checked-out slice branch likewise includes uncommitted work (#395).
+
+## [0.24.37] - 20261121
+
+### Fixed
+- A design or tasks step whose agent leaves the document without readable frontmatter (for example a revise round that drops the closing `---`) now fails with an error naming the file. Before, the run printed two "stamp failed" warnings, committed the damaged file and reviewed it (#385).
+
+## [0.24.36] - 20261121
+
+### Changed
+- Reviews get the guide's rule files marked for review (`general.md`) from `project-documents/ai-project-guide/project-guides/rules`, as well as the project's own. A project rule file of the same name replaces the guide's.
+- `review.inject_conventions` now defaults to false: the whole `AGENTS.md` or `CLAUDE.md` is no longer put into every review prompt. Move project rules reviewers must check into a rule file marked `steps: [review]`, or set the key true.
+
+## [0.24.35] - 20261121
+
+### Added
+- A rule file marked `steps: [review]` with no `paths` is sent to every review, for every provider. Use it for the rules reviewers must check (design rules, core principles).
+- Config key `review.inject_conventions` (default true): set it false to stop putting the whole `AGENTS.md` or `CLAUDE.md` into every review prompt once those rules live in rule files.
+- Every review file records what the reviewer was given and what it opened: `injected` (each file put in the prompt, with size, hash and whether it was whole), `filesRead` and `searches` (from the model's tool calls). A provider that reports no tool-call record gets `readRecord: unreported`. Pipeline run state stores `files_read` and `searches` for dispatch and review steps (#382).
+- Reviews take a recipe name wherever they take a model (`review-model`, a review step's `model`, `sq review --model`): several reviewers and comb filters run as one review with one verdict and one review file. Three recipes ship; add your own in `project-documents/user/recipes/`.
+- `sq benchmark recall report --real-work`: counts and cost of the recipe reviews your project has run.
+- Benchmark replays that pause for the PM are resumed with one standing answer, up to three times within the replay's cost cap, and the record counts the pauses. Replays no longer start `pipeline.on_pause_command`.
+- `sq benchmark recall run/report/label --recipe` takes a recipe name such as `haiku-sol-opus`; a file path still works.
+- Recipe `haiku-solr-luna-opus`: the D11 recipe with `sol-r` (OpenRouter) in place of `sol`, so it runs without Codex credits.
+- Document review files record the blob of the document they reviewed and of its parent (`reviewedBlob`, `reviewedBlobCurrent`, `parentBlob`, `parentBlobCurrent`), so a review of an uncommitted edit can be traced to the text it read.
+- `sq metrology ingest-reviews` also ingests slice, tasks and arch reviews, keeping their own finding categories and blob stamps.
+
+### Fixed
+- Claude reviewers no longer get the project's conventions twice. Squadron already puts `AGENTS.md` (or `CLAUDE.md`) in every review prompt; Claude Code was also loading `CLAUDE.md` and any `.claude/rules` file matching a file the reviewer opened. Reviews and judges now load no Claude Code settings, and the conventions file is listed in the review's `injected` record.
+- Claude agents with a declared tool list no longer load your MCP servers and claude.ai connectors (mail, drive, calendar). A review could have called them, and their definitions added about 55k tokens to every turn.
+- Benchmark leak scan: a confined Claude producer is no longer marked `leaked` for reads its sandbox denied or for running its own toolchain. Leak rules version is now 3.
+- Tasks and slice reviews now check the plan against the existing code: what each task or design section would break in code and tests that already exist, whether its claims about that code are true, and whether every state a step can leave behind has a command that ends it (#382).
+- Slice, tasks and arch reviews must account for every section of the document in a `## Coverage` section. A PASS that leaves a section out becomes CONCERNS and names the sections; the review file records `sectionsInDocument`, `sectionsCovered` and `sectionsNotCovered` (#382).
+- Slice, tasks and arch reviews (and the judges that compare those documents) now put the whole document and its parent in the prompt for every model. Before, a model that could read files was given only the paths and decided for itself how much to read, so a review could report on part of a document. Documents under review have no size limit (#382).
+- `sq benchmark run`: slice cases no longer fail before the writer starts, and Claude producers can no longer read files outside their sandbox (your home folder, other repositories). New config key `pipeline.claude_settings` passes Claude Code settings to pipeline sessions.
+- Building fix or slice cases while `sq benchmark recall run` is running no longer deletes the recall run's working folders.
+- Benchmark sandboxes (recall reviews, replays, fix and slice case qualification) build at commits that declare git submodules instead of failing; submodule folders are left empty. Rebuild fix and slice cases to pick up commits that failed this way.
+- `sq metrology ingest-reviews` files findings under their own category instead of `other` when the review already uses the current category names.
+- `sq metrology ingest-reviews` counts a file once when the paths you pass overlap.
+- Standalone `sq review` uses the same reviewers as the pipelines: `haiku-xhigh` for slice, tasks and code (were opus, opus and sonnet), and `fable-medium` for arch (was opus). The P2 arch pipeline also reviews with `fable-medium`, which costs more per review than before.
+
+## [0.24.34] - 20261118
+
+### Added
+- `sq benchmark recall` measures which code-review setup finds real escaped bugs: load case files (`cases add`), import the hand-run results (`import`), run reviewer and comb recipes with a cost bound and caps (`run`), decide undecided hits (`label`), and compare recipes with recall ranges and paired intervals (`report`).
+- `sol-r` alias: sol through OpenRouter, billed per call, for when the ChatGPT plan's Codex credits run out.
+
+## [0.24.33] - 20261117
+
+- First published release of the 0.24.32 changes below; 0.24.32 was tagged but never reached PyPI.
+
+## [0.24.32] - 20261117
+
+### Added
+- `sq benchmark slice-cases build --set NAME` turns a project's completed slices (recorded by `sq metrology slice-ranges`) into benchmark cases: the slice design and task file as they stood at the fork are the task and the landed branch is the reference. A slice that cannot be a case (landed twice, merged the target into its branch, no task file, no code change, no regression tests left) is counted by reason in `sq benchmark yield`, which now shows slice-case rows beside the fix-case rows.
+- `sq benchmark run` replays slice cases through `sq run P6 --producer-only` in a scrubbed sandbox registered with cf inside the sandbox's own home, so your cf project list is untouched.
+- `sq benchmark judge BENCHMARK_ID --max-cost USD` judges slice-case implementations pairwise from their diffs (bookkeeping files removed), each pair in both orders and each replay against the reference. It states its cost bound first, stops at the run cap, and skips pairs already judged. A case whose prompt is over `benchmark.judge_max_prompt_chars` is not judged and is counted.
+- `sq benchmark report` shows slice cases in their own table (headed `no regressions`) and, once judged, a pairwise section: a strength per config, the reference as a line that is never ranked, and a verdict per pair of configs.
+- Config keys `benchmark.judge_model` (the judge's alias, no default) and `benchmark.judge_max_prompt_chars` (default 400000).
+- Model aliases `hy4`, `hy4-flash` (Tencent Hy4), `minimax31-flash` (MiniMax M3.1 Flash) and `terra` (GPT-6.1 Terra on your ChatGPT plan).
+
+### Changed
+- Built-in pipeline defaults now follow the review benchmark: every review step uses `haiku-xhigh`; slice designs are written by `fable-medium`, architecture and task breakdowns by `opus-high`. `P56` and `P456` gain a `tasks-model` param. Override any of them with `-p`.
+- `judge-cycle`, `findings-addressed-cycle`, `compose-gate-example` and the review pools now use `minimax31-flash`, `hy4`, `mimo` and `glm-flash`, the cheap reviewers that found the most design flaws in the review benchmark.
+
+### Removed
+- Model aliases `minimax` (MiniMax M3, use `minimax31-flash`), `glm52` (use `glm-flash` or `glm53`), `sonnet-medium`, `opus-medium` and `fable-high`. The built-in effort variants are now `haiku-xhigh`, `sonnet-high`, `opus-high` and `fable-medium`; define any other in `~/.config/squadron/models.toml`. A pipeline that names a removed alias fails with an unknown-model error.
+
+### Fixed
+- `sq benchmark grade`'s review now sees a producer's edits to `*.toml`, `*.yaml` and `*.yml` files (dependencies, tool settings). Lockfiles, docs, data and images are still left out. Grades made before this are a different grader version, so the report treats them as older (#335).
+- `sq run fix` with a Codex model can now change files. The fix step ran Codex read-only and ended "fix blocked: The workspace is read-only". A fix now gets the same project rules as an implementation (#330).
+
+## [0.24.31] - 20261115
+
+### Added
+- `sq run fix <issue>` reads the issue from GitHub (every comment included) and fixes it the way the fix rule says: a test that fails for the reported reason, the change, the project's own format, lint, typecheck and test gates, and one `fix:` commit with `Fixes #<issue>`. `-p issue-file=PATH` uses frozen issue text instead. It refuses a dirty tree up front, never pushes or posts, and works from `/sq:run fix` too.
+- `sq review slice <path>` and `sq review tasks <path>` now save the review when the file name follows the naming convention (`104-slice.name.md`) and Context Forge lists that file under that slice, exactly as `sq review slice 104` would. Other names still run unsaved, with the warning saying why (#142).
+- `/sq:monitor [run-id]` (Codex: `$sq-monitor`) watches the pipeline running in this repository until it stops, then reads its reviews, fixes the findings that are valid and important, drops the rest with a reason each, and saves a `/sq:summary`. A paused run is reported with what it needs: the reset time, or the decisions behind a `BLOCKED:` task (#320).
+- `sq runs list --json` entries now carry each run's `params` (slice, models), `started_at`, and for a running run its `active_step` and `liveness` (`live`, `stale`, `orphaned` or `unowned`) (#192).
+- `-p commit-to=current` makes the fix commit on the checked-out branch instead of the integration target, so a fix can run in a repository that Context Forge does not know.
+
+- `sq run <pipeline> <slice> --producer-only` runs only the step that writes the code (for `P6`, `implement`) and stops after its commit, with no review, close-out or merge. It refuses a pipeline with several such steps, and runs from the slice's own branch only. It also works with `--prompt-only` and from `/sq:run`.
+- `sq benchmark run --set NAME --model ALIAS … --max-cost USD` replays a case set's fix cases: for each case and model it runs the producer in a clean sandbox, stores the diff and a record (outcome, cost, a scan for reads of your checkout or the code host), and prints the cost bound before it starts. A run that hits its cap exits 2 and resumes where it stopped; an interrupted run is reported and its leftover sandbox removed. `sq benchmark replay-show RECORD [--diff]` prints a record or its diff.
+
+- `sq benchmark grade BENCHMARK_ID --max-cost USD` grades a benchmark's replays and each case's reference fix in fresh sandboxes: the hidden tests, the start commit's own suite, a lint and type snapshot, and a fixed code review of the diff. It prints its cost bound first, stops at the cap with exit 2, and resumes where it stopped. Edits to existing tests, tool config and added suppressions are counted, never honored.
+- `sq benchmark report BENCHMARK_ID [--json]` prints per-config pass fractions, a paired bootstrap comparison ("not distinguishable" when the interval spans zero, "too few cases" under five), review findings flagged as from an unmeasured reviewer, cost and time, and every absence. `/sq:benchmark` mirrors both.
+- `sq benchmark yield` adds a measured sample-count line when a graded benchmark has enough cases.
+
+### Changed
+- A review run with `--no-tools` now tells the model it has no tools and no longer sends the SDK's tool-use preset, so the model writes the review instead of ending its turn on tool calls it cannot make.
+- A capped SDK run now stops at the cap inside a dispatch, not only after each action.
+
+### Fixed
+- A review run with `--no-tools` on the SDK no longer sends the Claude Code tool prompt and now tells the model it has no tools, so models stop answering with tool-call text and no review.
+- A pipeline with no step that uses Context Forge no longer calls `cf` when it starts.
+- A review or other SDK call that hits a usage limit (or a login or server error) now fails with the CLI's notice, such as "You've hit your 5-hour limit · resets 11:20am", instead of returning that notice as the model's reply with verdict UNKNOWN (#325).
+
+## [0.24.28] - 20261112
+
+### Fixed
+- A review or summary step with `allowed_tools: []` now fails before its model call, with `tool_isolation`, when its provider would still run tools (an SDK summary's shared session, or a provider that cannot drop its own tools), as dispatch steps already do (#306).
+- The findings-addressed judge's spend now counts toward the run's totals, `sq stats` and `pipeline.max_cost_usd`, and `sq review resolve` prints what its judge call cost (#294).
+- A planning pipeline (design, tasks or architecture commit) started from the wrong branch now stops before its first step, naming the branch it expected, instead of spending a dispatch and review and failing at the final commit (#277).
+- `sq run --resume --item` on a `tasks-plan` or `slices-plan` run no longer flags an item "dependency N not complete" because the dependency isn't implemented yet; only `implement-plan` needs that (#298).
+
+## [0.24.27] - 20261111
+
+### Added
+- `sq benchmark fix-cases build --set NAME` turns a project's issue-closing commits into fix cases: each commit is checked and either qualified (a real bug fix with hidden tests that fail before the fix and pass after it, written against the packaged API and without patching project code) or rejected with a named reason. `sq benchmark fix-cases show COMMIT|CASE` prints the verdict for each test.
+- `sq benchmark yield` reports, per project and pooled, how many commits qualified, why the rest were rejected, and whether that many cases can tell two configurations apart.
+- `/sq:benchmark` runs these commands from Claude Code and Codex.
+- The `branch: merge` step squashes a slice branch's commits (implement passes, review fixes, DEVLOG entry) into one `feat: implement slice N` commit before merging. A branch with only one commit, or with commits already pushed, is left as it is.
+
+## [0.24.26] - 20261110
+
+### Fixed
+- A code review no longer keeps PASS when most of the diff never reached the model (#309), or when a large diff got fewer successful tool calls than a floor (#311). Either caps it at CONCERNS. Limits: `review.max_unseen_diff_fraction`, `review.large_diff_chars`, `review.min_tool_calls_large_diff`.
+- Review artifacts show an `Evidence:` line beside the verdict with tool calls made and diff characters seen (#311).
+- `sq benchmark` copies carried login files into the sandbox instead of linking them, so a tool can no longer rewrite your real login (#301).
+
+## [0.24.25] - 20261109
+
+### Added
+- `sq benchmark` sandboxes on the `sdk` profile now carry `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) when it is set, so a macOS Keychain login no longer leaves the sandbox without credentials.
+
+### Fixed
+- `read_file` no longer rejects a call that names the same file as both `path` and `paths` (#310). A call that names different files still errors, and the error now says what the call sent.
+
+## [0.24.24] - 20261107
+
+### Added
+- `sq benchmark auth-check` reports whether each provider profile's login still works in the scrubbed producer environment, and `sq benchmark sandbox REV` builds a history-free sandbox at a commit, installs its locked environment, and can run its tests with failures classified.
+- `sq runs list --json` lists runs as JSON with each run's status, working directory and checkpoint. Run files now record the directory a run started in.
+- A dispatch step with `allowed_tools: []` now runs on Claude (SDK) models instead of failing with `tool_isolation` (#299). It runs one-shot with no tools, no `CLAUDE.md` or settings and no Claude Code system prompt; any tool use fails the step. `sq run --validate --strict` reports a no-tools step whose model cannot be isolated.
+- `pipeline.on_pause_command` starts a command, detached, whenever an `sq run` ends paused (#302). It gets the run id as its last argument and runs in the run's directory, after the run lock is released. `--no-pause-hook` skips it for one run.
+
+## [0.24.23] - 20261105
+
+### Fixed
+- Effort sent is now recorded on every dispatch path: compaction, the replay judge, and the findings-addressed gate and `sq review resolve` (which now run at their alias's `effort`, so cost and latency can change). `sq _dispatch-run` takes `--effort`. `sq replay report` merges aliases that sent the same thing into one row; replays recorded before this release report as separate rows until re-run.
+- SDK dispatches no longer fail with "JSON message exceeded maximum buffer size" when the agent edits a file larger than 1 MiB.
+- An implement step no longer ends with task items still unchecked (#293). If the agent stops early, for example to wait on a background task-checker, the session is prompted to continue; if it still checks nothing off, the step fails with `unfinished_tasks` instead of running review and merge on partial work. A rerun of a slice branch that has commits but unchecked items now continues the implementation instead of skipping it.
+
+## [0.24.22] - 20261104
+
+- First published release of the 0.24.21 changes below; 0.24.21 was tagged but never reached PyPI.
+
+## [0.24.21] - 20261104
+
+### Added
+- `sq run --max-cost <usd>` and a pipeline file's `max_cost_usd` set a dollar cap for one run or one pipeline, overriding `pipeline.max_cost_usd` (#241).
+- `sq run --io-dir <dir>` reads dispatch steps' `prompt_files` from, and writes their `reply_file` and `delivered_prompt_file` to, that directory instead of the working directory (#292).
+- A `commit` pipeline step commits only files matching its `paths` globs, and refuses if anything else changed, HEAD moved during the run, or the branch is not the integration target (#292).
+
+## [0.24.20] - 20261104
+
+### Fixed
+- `-p a=1, b=2` (a space after the comma) now works on `sq run` and the `sq review` commands instead of failing with `expected key=value` (#291).
+- `tasks-plan` and other per-slice loops no longer log a "cannot resolve slice" traceback from the item-reset summary step.
+
+## [0.24.19] - 20261104
+
+### Fixed
+- A model alias's `effort` now applies to pipeline steps that run in the shared SDK session (dispatch, summary, compact). The session opens at the effort of its first step; a later step asking for a different effort runs at the session's and logs a warning. Usage records show the effort actually used (#216).
+
+## [0.24.18] - 20261103
+
+### Added
+- Planning loops resolve the notes their final review leaves before they finish, so the document, its review and the resolution land as one commit instead of needing a hand-made follow-up commit.
+
+## [0.24.17] - 20261103
+
+### Added
+- An implement step now checks the slice design for `pending-pm` decisions before it starts. If any are pending, the run pauses naming each one and spends no model call; answer them in the design and `sq run --resume <id>` (#240).
+
+### Fixed
+- `sq pipelines list` keeps a built-in that a user or project pipeline shadows in the Built-in group and its count, marked `shadowed by user` (or `project`); every hidden level is listed (#283).
+- A review finding citing a range that ends one line past the end of the file (`path:24-356` on a 355-line file) is no longer marked `location_verified: false`; it is a sloppy span, not a phantom citation (#196).
+- `sq stats producers` no longer pools `sq replay` runs with observed runs; new replay runs are marked and left out, and the footer counts them. Replay runs from before this change are not marked and still count (#229).
+
+## [0.24.16] - 20261103
+
+### Added
+- `sq review slice|arch|tasks|code` accept `-p review-model=<model>` as an alias for `--model`, so the `sq run` form works. Any other key is an error; giving both with different values is an error (#286).
+
+### Changed
+- `review.max_file_size_bytes` now caps each file's part of a code review's diff instead of the whole diff, so a big diff of small files is no longer cut. When a file is still cut or left out, the reviewer is told which, the review artifact lists them, and a PASS that never read them is capped to CONCERNS naming them (#278).
+- Code reviews are told to read the files behind a finding before reporting PASS. A review that was given tools and read nothing now says so: a **Coverage** line in the artifact, and a warning in the log when every tool call failed too (#279).
+
+### Fixed
+- `sq run` no longer needs a registered Context Forge project for a pipeline whose steps don't use it, such as one made only of plain dispatch steps, so it can run from any directory (#288).
+
+## [0.24.14] - 20261102
+
+### Added
+- Dispatch steps can read files and earlier replies and write their own: `prompt_files`, `reply_from`, `reply_format: json`, `reply_file` and `delivered_prompt_file`. A step sees only what you give it, and a failed step never leaves a half-written file. See the Pipeline Guide (#284).
+- `sq run <pipeline> --validate --strict` also fails on step keys the step type does not read, so a typo is caught instead of ignored. Plain `--validate` is unchanged (#284).
+
+### Changed
+- A dispatch step with `allowed_tools: []` on the SDK or Codex now fails before the model call (`failure_kind: tool_isolation`) instead of running with tools. Use a model whose provider runs no tools of its own, such as an OpenRouter alias (#284).
+
+## [0.24.13] - 20261102
+
+### Changed
+- Planning loops now leave one commit per document. When a loop that commits each round finishes, its round commits, the phase commit before it, and any commits the dispatch agent made along the way become a single commit (`docs: add slice 202 design (review: PASS)`). History is rewritten only when the commits are provably the loop's own, unpublished, and still the tip of the target branch; otherwise it is left alone with a warning. The old round commits stay reachable under `refs/squadron/pre-collapse/` (#257).
+
+### Fixed
+- Pipeline summary steps now read the slice's design and task files and the run's reviews, so a summary written after `sq run --resume` carries the slice's content, not just commit subjects. A summary model that is not Claude gets `read_file` for this unless the step declares its own tools (#282).
+- `/sq:summary --restore` with no key restores the session's own summary (`interactive`) even when a pipeline run saved a newer one; with no interactive summary it still takes the most recent. Restore a pipeline summary with `--key` (#282).
+
+## [0.24.12] - 20261101
+
+### Removed
+
+- `sq squash` and the `squash` pipeline step. Planning pipelines no longer fail at a squash step. A pipeline file that still has a `squash:` step fails to load with a message telling you to delete it.
+
+## [0.24.11] - 20261031
+
+### Added
+
+- `sq metrology baseline [PATH]`: start measuring an existing project in one command. It checks your settings, prints the scope, snapshots the clean HEAD, runs the audit series there and writes the noise floor.
+- `sq metrology slice-ranges`, `sq metrology snapshot --commit REV` and `sq metrology report slice|project|history`: record where each slice landed, measure any commit without touching your checkout, and roll up what a slice changed.
+- `sq squash --drop-backups`: delete every `squash-backup/*` tag in one go once you're happy with your squashes (`--dry-run` lists them).
+
+### Fixed
+
+- `sq squash tasks N` no longer stops at a task review response that also edits the slice design.
+- `sq squash` no longer says "no unpushed commit touches the artifact" when commits do touch it alongside other files; it names the newest one and the extra files.
+
+## [0.24.10] - 20261029
+
+### Added
+
+- `sq onboard register-comprehension` tells cf where the newest codebase comprehension doc is. The comprehension analysis runs it after writing or refreshing the doc, so cf's Phase 2–4 builds can point at it. Needs cf 0.19.22 or later.
+
+## [0.24.9] - 20261028
+
+### Fixed
+
+- An implement step whose agent stops on a question now pauses the run (`checkpoint.kind: agent_question`) instead of counting as done and going on to review and merge. Answer with `sq run --resume <id> --instructions "<answer>"`.
+
+### Added
+
+- `sq runs wait --json` reports `failure.agent_text`, the agent's final text, when a step failed because it wrote no artifact, so a supervisor no longer parses it out of `failure.message`.
+
+## [0.24.8] - 20261028
+
+### Fixed
+
+- `/sq:onboard` adds `project-documents/ai-project-guide/`, `.claude/` and `.context-forge/` to the `/understand` ignore file before building the graph, so the guide's markdown no longer dominates it (#275).
+- `sq squash` finds the revise-loop run even when a one-commit stretch (a checkbox update, a status flip) sits nearer HEAD, instead of reporting `nothing to squash`. When there is truly nothing, it now says why and names the commit that cut the newest stretch (#276).
+- A user or project pipeline that overrides a built-in and lacks one of its steps (such as `squash`) now logs a warning when it loads (#276).
+
+## [0.24.6] - 20261027
+
+### Added
+
+- `sq onboard` reports where an existing codebase stands on adoption into Context Forge and names the next step. `/sq:onboard` (Codex: `$sq-onboard`) runs the steps for you; `sq onboard register`, `decline` and `prompt` make the cf calls. Cf calls made by `sq onboard` time out after `cf.cli_timeout_s` seconds (default 300).
+- `sq metrology ingest-reviews` writes one record per code-review file into the metrology store, so review findings can be counted. Re-running it is safe: it replaces each file's record.
+- `sq review code` now asks for a category on every finding from the same ten-value vocabulary the tech-debt audit uses, plus `correctness`. A category outside it is recorded as `other` with the model's own wording kept as `rawCategory`, and the review file is marked `categoriesNormalized: true`. Older reviews are mapped to the same vocabulary when ingested.
+
+### Changed
+
+- Context Forge 0.19.18 or later is now required: squadron reads each slice-plan entry's `retroactive` flag, and an older cf now fails with an error naming the requirement. Phase steps now refuse a retroactive slice-plan entry.
+
+### Removed
+
+- `sq probe`; `sq onboard` replaces it.
+
 ## [0.24.5] - 20261025
 
 - `sq squash` now works after other commits land on top. It finds the artifact's run anywhere in unpushed history, including under a merged slice branch. It collapses the run and recreates everything above it with unchanged content, so arch, slice and tasks can each be squashed after the slice merges. Review responses that also edit the architecture or slice plan no longer split a run. (#271)

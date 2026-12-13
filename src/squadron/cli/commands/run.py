@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import socket
 import sys
@@ -11,7 +12,7 @@ from collections.abc import Coroutine
 from contextlib import AbstractAsyncContextManager, ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 import typer
 import yaml
@@ -23,6 +24,8 @@ from rich.table import Table
 if TYPE_CHECKING:
     from squadron.pipeline.intelligence.pools.backend import PoolBackend
 
+from squadron.cli.commands.param_parsing import param_pairs
+from squadron.cli.commands.run_directory import enter_run_directory
 from squadron.cli.commands.run_dry_run import render_steps
 from squadron.cli.commands.run_item import (
     USAGE_EXIT,
@@ -30,6 +33,16 @@ from squadron.cli.commands.run_item import (
     handle_flagged_resume,
     handle_item_resume,
 )
+from squadron.cli.commands.run_producer_only import (
+    apply_producer_only,
+    check_code_branch,
+    check_producer_only_flags,
+    dry_run_line,
+    narrow_for_params,
+    print_stop_line,
+    producer_only_record,
+)
+from squadron.cli.commands.run_until import apply_until, check_until_flags
 from squadron.cli.run_views import render_run_status, status_color
 from squadron.events import EventType, bootstrap_event_actions
 from squadron.events.contexts import PostActionContext
@@ -55,6 +68,9 @@ from squadron.pipeline.classification import (
 from squadron.pipeline.control_params import (
     ACCEPT_DECISION,
     OVERRIDE_INSTRUCTIONS,
+    PARENT_CONFLICT_RULING,
+    RUN_IO_DIR,
+    RUN_MAX_COST,
     reserved_param_error,
 )
 from squadron.pipeline.executor import (
@@ -66,6 +82,7 @@ from squadron.pipeline.executor import (
 )
 from squadron.pipeline.failure_kind import AGENT_QUESTION_KEY
 from squadron.pipeline.git_ops import GitEnvironmentError
+from squadron.pipeline.head_stamp import record_first_head
 from squadron.pipeline.intelligence.pools.backend import DefaultPoolBackend
 from squadron.pipeline.intelligence.pools.models import PoolNotFoundError
 from squadron.pipeline.item_eligibility import item_decisions
@@ -76,8 +93,12 @@ from squadron.pipeline.loader import (
     validate_pipeline,
 )
 from squadron.pipeline.models import ActionResult, PipelineDefinition, StepConfig
+from squadron.pipeline.parent_conflict import ParentConflictPause
+from squadron.pipeline.pause_hook import start_pause_command
+from squadron.pipeline.producer_only import ProducerOnlyError
 from squadron.pipeline.prompt_renderer import (
     CompletionResult,
+    PromptOnlyUnsupportedError,
     StepInstructions,
     render_step_instructions,
 )
@@ -86,8 +107,10 @@ from squadron.pipeline.run_heartbeat import RunHeartbeat, heartbeat_interval_s
 from squadron.pipeline.run_liveness import is_live
 from squadron.pipeline.run_lock import RunLockError, pipeline_mutates, project_run_lock
 from squadron.pipeline.run_session import classify_for_run, pipeline_session
+from squadron.pipeline.run_spend import read_cost_cap, remaining_budget
 from squadron.pipeline.state import (
     ExecutionMode,
+    ProducerOnlyRecord,
     RunOwner,
     RunState,
     SchemaVersionError,
@@ -96,6 +119,8 @@ from squadron.pipeline.state import (
 )
 from squadron.pipeline.steps import StepTypeName
 from squadron.pipeline.steps.dispatch import step_artifact_kind
+from squadron.pipeline.steps.utils import any_step_needs_context_forge
+from squadron.pipeline.until import UNTIL_FLAG, UntilError, narrow_until_for_params
 
 _logger = logging.getLogger(__name__)
 
@@ -122,27 +147,39 @@ def _resolve_target(
     return None
 
 
-def _param_pairs(param_list: list[str] | None) -> list[tuple[str, str]]:
-    """Split ``--param`` entries into (key, value) pairs.
+def _check_max_cost(value: float | None) -> float | None:
+    """Reject a non-positive or non-finite ``--max-cost`` before anything runs (#241)."""
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise typer.BadParameter(f"must be a positive number of dollars, got {value}")
+    return value
 
-    One entry may hold several comma-separated pairs (``-p a=1,b=2``, #207). A pair
-    with no key or no ``=`` is an error, never a silently empty value.
+
+def _check_io_dir(value: Path | None) -> Path | None:
+    """``--io-dir`` must name an existing directory by absolute path (#292)."""
+    if value is None:
+        return None
+    if not value.is_absolute():
+        raise typer.BadParameter(f"must be an absolute path, got {value}")
+    if not value.is_dir():
+        raise typer.BadParameter(f"is not an existing directory: {value}")
+    return value
+
+
+def _set_run_options(params: dict[str, object], max_cost: float | None, io_dir: Path | None) -> None:
+    """Record ``--max-cost`` and ``--io-dir`` in the run's params.
+
+    The executor and its actions read them there, and a resume keeps them; a resume's
+    own flag replaces the stored value.
     """
-    pairs: list[tuple[str, str]] = []
-    for entry in param_list or []:
-        for pair in entry.split(","):
-            key, sep, value = pair.partition("=")
-            if not key.strip() or not sep:
-                raise typer.BadParameter(
-                    f"Invalid --param '{pair.strip()}' in '{entry}': expected key=value"
-                )
-            pairs.append((key.strip(), value.strip()))
-    return pairs
+    if max_cost is not None:
+        params[RUN_MAX_COST] = max_cost
+    if io_dir is not None:
+        params[RUN_IO_DIR] = str(io_dir)
 
 
 def _apply_param_overrides(params: dict[str, object], param_list: list[str] | None) -> None:
     """Apply ``--param key=value`` entries to *params* in place (they override defaults)."""
-    for key, value in _param_pairs(param_list):
+    for key, value in param_pairs(param_list):
         if (reserved := reserved_param_error(key)) is not None:
             raise typer.BadParameter(reserved)
         params[key] = value
@@ -218,7 +255,17 @@ def _load_run_definition(state: RunState, *, file: TextIO) -> PipelineDefinition
     """
     target = state.load_target
     try:
-        return load_pipeline(target)
+        definition = load_pipeline(target)
+        # A producer-only run stays producer-only on every resume path (slice 424 D3).
+        selection = narrow_for_params(definition, state.params)
+        narrowed = definition if selection is None else selection.definition
+        # An --until run stops at the same step on every resume (slice 428 D5).
+        return narrow_until_for_params(narrowed, state.params)
+    except (ProducerOnlyError, UntilError) as exc:
+        rprint(
+            f"[red]Error: the pipeline changed shape since the run started: {escape(str(exc))}[/red]",
+            file=file,
+        )
     except FileNotFoundError:
         rprint(f"[red]Error: Pipeline '{escape(target)}' not found.[/red]", file=file)
     except (ValidationError, yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
@@ -278,7 +325,9 @@ def _resume_params(
     """
     params = dict(state.params)
     if instructions is not None:
-        params[OVERRIDE_INSTRUCTIONS] = instructions
+        # An answer to a parent conflict rules that loop only, never every later dispatch.
+        conflict = state.paused_on_parent_conflict(resume_from)
+        params[PARENT_CONFLICT_RULING if conflict else OVERRIDE_INSTRUCTIONS] = instructions
     if decision is ItemDecision.ACCEPT:
         step = next(s for s in definition.steps if s.name == resume_from)
         if step.step_type != StepTypeName.LOOP:
@@ -316,6 +365,7 @@ async def _run_pipeline(
     pool_policy: PoolClassificationPolicy = PoolClassificationPolicy.LAZY,
     item_rerun: ItemRerun | None = None,
     new_run_id: str | None = None,
+    replay: bool = False,
 ) -> PipelineResult:
     """Load, validate, and execute a pipeline end-to-end.
 
@@ -337,13 +387,20 @@ async def _run_pipeline(
         raise ValueError("new_run_id and run_id cannot both be given")
     definition = load_pipeline(pipeline_name)
 
-    errors = validate_pipeline(definition)
+    errors = validate_pipeline(definition, cwd=os.getcwd())
     if errors:
         msg = "; ".join(f"{e.field}: {e.message}" for e in errors)
         raise ValueError(f"Pipeline '{pipeline_name}' has validation errors: {msg}")
+    selection = narrow_for_params(definition, params)
+    if selection is not None:
+        definition = selection.definition
+    definition = narrow_until_for_params(definition, params)
 
     cf_client = ContextForgeClient()
-    _check_cf(cf_client)
+    # #288: a pipeline whose steps never call cf (e.g. prompt-only dispatches) runs from any
+    # directory, not only inside a registered Context Forge project.
+    if any_step_needs_context_forge(definition.steps):
+        _check_cf(cf_client)
 
     state_mgr = StateManager(runs_dir=runs_dir)
     # SDK runs are owned and heartbeated (slice 174 D13); prompt-only runs stay unowned.
@@ -353,6 +410,7 @@ async def _run_pipeline(
     if run_id is None:
         owner = RunOwner.current(interval) if interval is not None else None
         run_name, run_path = _run_record_identity(pipeline_name)
+        record_first_head(params, os.getcwd())
         run_id = state_mgr.init_run(
             run_name,
             params,
@@ -360,6 +418,9 @@ async def _run_pipeline(
             execution_mode=execution_mode,
             owner=owner,
             pipeline_path=run_path,
+            replay=replay,
+            working_directory=os.getcwd(),
+            producer_only=None if selection is None else producer_only_record(selection),
         )
         _announce_run_id(run_id)
 
@@ -397,7 +458,7 @@ async def _run_pipeline(
                 item_rerun=item_rerun,
                 _action_registry=_action_registry,
             )
-        except BaseException:
+        except BaseException as exc:
             # Finalize with a synthetic failed result on any unhandled exception
             failed = PipelineResult(
                 pipeline_name=pipeline_name,
@@ -405,7 +466,8 @@ async def _run_pipeline(
                 step_results=[],
                 error="Interrupted or unhandled exception",
             )
-            state_mgr.finalize(run_id, failed)
+            halt_message = str(exc) if isinstance(exc, GitEnvironmentError) else None
+            state_mgr.finalize(run_id, failed, halt_message=halt_message)
             raise
 
     state_mgr.finalize(run_id, result)
@@ -423,6 +485,7 @@ async def _run_pipeline_sdk(
     strict: bool = False,
     item_rerun: ItemRerun | None = None,
     new_run_id: str | None = None,
+    replay: bool = False,
 ) -> PipelineResult:
     """Create an SDK session if needed, run the pipeline, and disconnect on exit.
 
@@ -446,14 +509,18 @@ async def _run_pipeline_sdk(
 
     # Validate before classification — fail fast on bad YAML
     definition = load_pipeline(pipeline_name)
-    errors = validate_pipeline(definition)
+    errors = validate_pipeline(definition, cwd=os.getcwd())
     if errors:
         msg = "; ".join(f"{e.field}: {e.message}" for e in errors)
         raise ValueError(f"Pipeline '{pipeline_name}' has validation errors: {msg}")
+    selection = narrow_for_params(definition, params)
+    if selection is not None:
+        definition = selection.definition
+    definition = narrow_until_for_params(definition, params)
 
     try:
         classification = classify_for_run(
-            definition, model_override=model_override, params=params, strict=strict
+            definition, model_override=model_override, params=params, strict=strict, cwd=os.getcwd()
         )
     except ClassificationError as exc:
         rprint(f"[red]Error: Pipeline classification failed — {escape(str(exc))}[/red]")
@@ -479,7 +546,12 @@ async def _run_pipeline_sdk(
             step.profile,
         )
 
-    async with pipeline_session(classification) as session:
+    # The SDK stops a dispatch that crosses the run's cap (slice 424 D9); nothing is spent
+    # yet at this point, so the whole cap is the budget. A mistyped cap fails here.
+    cap = read_cost_cap(
+        os.getcwd(), run_override=params.get(RUN_MAX_COST), pipeline_cap=definition.max_cost_usd
+    )
+    async with pipeline_session(classification, max_budget_usd=remaining_budget(cap, 0.0)) as session:
         try:
             result = await _run_pipeline(
                 pipeline_name,
@@ -495,6 +567,7 @@ async def _run_pipeline_sdk(
                 pool_policy=classification.policy,
                 item_rerun=item_rerun,
                 new_run_id=new_run_id,
+                replay=replay,
             )
         except LazySessionConnectError as exc:
             # State is already saved by _run_pipeline's BaseException handler.
@@ -596,7 +669,7 @@ def _extract_model_override(model: str | None, param: list[str] | None) -> str |
     """
     if model is not None:
         return model
-    for key, value in _param_pairs(param):
+    for key, value in param_pairs(param):
         if key == "model" and value:
             return value
     return None
@@ -615,7 +688,7 @@ def _handle_explain(
         rprint(f"[red]Error: Pipeline '{escape(str(pipeline_name))}' not found.[/red]")
         raise typer.Exit(1) from None
 
-    errors = validate_pipeline(definition)
+    errors = validate_pipeline(definition, cwd=os.getcwd())
     if errors:
         for err in errors:
             rprint(f"[red]{escape(str(err.field))}: {escape(str(err.message))}[/red]")
@@ -634,7 +707,11 @@ def _handle_explain(
 
     try:
         classification = classify_for_run(
-            definition, model_override=cli_override, params=explain_params, strict=strict
+            definition,
+            model_override=cli_override,
+            params=explain_params,
+            strict=strict,
+            cwd=os.getcwd(),
         )
     except ClassificationError as exc:
         rprint(f"[red]Error: Classification failed — {escape(str(exc))}[/red]")
@@ -694,12 +771,32 @@ def _display_result(result: PipelineResult) -> None:
     _display_recovery(result)
 
 
+def _finish_run(
+    result: PipelineResult,
+    pause_hook: bool,
+    producer_only: ProducerOnlyRecord | None = None,
+) -> NoReturn:
+    """Show the result, start the on-pause command for a paused run, and exit.
+
+    Called after ``_locked`` returned, so the run lock is already released (#302).
+    A producer-only run also prints its stop line (slice 424 D3).
+    """
+    _display_result(result)
+    print_stop_line(result, producer_only)
+    if pause_hook and result.status == ExecutionStatus.PAUSED and result.run_id is not None:
+        start_pause_command(result.run_id, os.getcwd())
+    raise typer.Exit(_exit_code(result))
+
+
 def _display_recovery(result: PipelineResult) -> None:
     """The command that picks the run up again, when there is one (#248)."""
     if result.run_id is None:
         return
     run_id = escape(result.run_id)
     if result.status in (ExecutionStatus.PAUSED, ExecutionStatus.FAILED):
+        if (conflict := _parent_conflict(result)) is not None:
+            _print_parent_conflict(result.run_id, conflict.question, conflict.review_file)
+            return
         if (question := _agent_question(result)) is not None:
             rprint(f"Agent is waiting for an answer: {escape(question)}")
             rprint(f'Answer with: [bold]sq run --resume {run_id} --instructions "<answer>"[/bold]')
@@ -715,8 +812,35 @@ def _display_recovery(result: PipelineResult) -> None:
         rprint(f"Retry flagged items: [bold]sq run --resume {run_id} --flagged[/bold]")
 
 
+def _print_parent_conflict(run_id: str, question: str, review_file: str | None) -> None:
+    """A parent-conflict pause's question and the command that answers it (slice 438)."""
+    rprint(escape(question))
+    if review_file is not None:
+        rprint(f"Review: {escape(review_file)}")
+    rprint(f'Answer with: [bold]sq run --resume {escape(run_id)} --instructions "<answer>"[/bold]')
+
+
+def _confirm_new_run_over_conflict(run: RunState) -> None:
+    """Show a parent-conflict pause instead of offering to resume it (slice 438 D5).
+
+    Returns when a new run is wanted; otherwise exits with nothing run.
+    """
+    checkpoint = run.checkpoint
+    assert checkpoint is not None and checkpoint.question is not None
+    _print_parent_conflict(run.run_id, checkpoint.question, checkpoint.review_file)
+    if not typer.confirm("Start a new run instead?", default=False):
+        raise typer.Exit(0)
+
+
+def _parent_conflict(result: PipelineResult) -> ParentConflictPause | None:
+    """The question of a loop that paused on a parent conflict (slice 438)."""
+    return next(
+        (sr.parent_conflict for sr in result.step_results if sr.parent_conflict is not None), None
+    )
+
+
 def _agent_question(result: PipelineResult) -> str | None:
-    """What a paused agent asked when it ended on a question with no artifact (#249)."""
+    """The final text of an agent that stopped to wait for an answer (#249, #406)."""
     for sr in result.step_results:
         for ar in sr.action_results:
             question = ar.metadata.get(AGENT_QUESTION_KEY)
@@ -783,10 +907,21 @@ def _render_prompt_only_step(
             resolver=resolver,
             run_id=run_id,
             verbosity=verbosity,
+            cwd=os.getcwd(),
         )
     except (ModelResolutionError, ModelPoolNotImplemented, PoolNotFoundError) as exc:
         _logger.exception("prompt-only: model resolution failed for step %r", step.name)
         rprint(f"[red]Error: model resolution failed — {escape(str(exc))}[/red]", file=sys.stderr)
+        raise typer.Exit(1) from None
+    except PromptOnlyUnsupportedError as exc:
+        # An expected, named refusal: the message says what to do, so no traceback.
+        _logger.warning("prompt-only: step %r: %s", step.name, exc)
+        rprint(f"[red]Error: step '{escape(step.name)}': {escape(str(exc))}[/red]", file=sys.stderr)
+        raise typer.Exit(1) from None
+    except GitEnvironmentError as exc:
+        # A fix step reads HEAD and the branch while rendering; git that cannot say ends it.
+        _logger.exception("prompt-only: git state unreadable for step %r", step.name)
+        rprint(f"[red]Error: step '{escape(step.name)}': {escape(str(exc))}[/red]", file=sys.stderr)
         raise typer.Exit(1) from None
 
 
@@ -796,8 +931,14 @@ def _handle_prompt_only_init(
     model_override: str | None,
     param_list: list[str] | None,
     verbosity: int = 0,
+    producer_only: bool = False,
+    until: str | None = None,
 ) -> None:
-    """Initialize a prompt-only run and emit the first step's JSON."""
+    """Initialize a prompt-only run and emit the first step's JSON.
+
+    With *producer_only* the run holds only the pipeline's producer step (slice 424 D3);
+    with *until* it holds the steps up to and including that one (slice 428 D5).
+    """
     try:
         definition = load_pipeline(pipeline_name)
     except FileNotFoundError:
@@ -807,7 +948,7 @@ def _handle_prompt_only_init(
         )
         raise typer.Exit(1) from None
 
-    errors = validate_pipeline(definition)
+    errors = validate_pipeline(definition, cwd=os.getcwd())
     if errors:
         rprint(
             f"[red]Validation errors for '{escape(str(definition.name))}':[/red]",
@@ -818,10 +959,22 @@ def _handle_prompt_only_init(
         raise typer.Exit(1)
 
     params = _assemble_params(definition, target, model_override, param_list)
+    record = None
+    if producer_only:
+        selection = apply_producer_only(definition, params)
+        check_code_branch(selection, params, os.getcwd())
+        definition = selection.definition
+        record = producer_only_record(selection)
+    definition = apply_until(definition, params, until)
     state_mgr = StateManager()
     run_name, run_path = _run_record_identity(pipeline_name)
     run_id = state_mgr.init_run(
-        run_name, params, execution_mode=ExecutionMode.PROMPT_ONLY, pipeline_path=run_path
+        run_name,
+        params,
+        execution_mode=ExecutionMode.PROMPT_ONLY,
+        pipeline_path=run_path,
+        working_directory=os.getcwd(),
+        producer_only=record,
     )
     _announce_run_id(run_id)
 
@@ -874,14 +1027,13 @@ def _handle_prompt_only_next(
         # All done — finalize and return completion
         from squadron.pipeline.executor import PipelineResult
 
-        state_mgr.finalize(
-            run_id,
-            PipelineResult(
-                pipeline_name=state.pipeline,
-                status=ExecutionStatus.COMPLETED,
-                step_results=[],
-            ),
+        completed = PipelineResult(
+            pipeline_name=state.pipeline,
+            status=ExecutionStatus.COMPLETED,
+            step_results=[],
         )
+        state_mgr.finalize(run_id, completed)
+        print_stop_line(completed, state.producer_only, file=sys.stderr)
         result = CompletionResult(
             status="completed",
             message="All steps complete",
@@ -1078,10 +1230,15 @@ def run(
     ),
     model: str | None = typer.Option(None, "--model", "-m", help="Model override."),
     param: list[str] | None = typer.Option(
-        None, "--param", "-p", help="Param as key=value; several may be comma-separated (a=1,b=2)."
+        None,
+        "--param",
+        "-p",
+        help="Param as key=value; several may be comma-separated (a=1,b=2 or a=1, b=2).",
     ),
     from_step: str | None = typer.Option(None, "--from", help="Start execution from this step."),
-    resume: str | None = typer.Option(None, "--resume", "-r", help="Resume a paused run by run-id."),
+    resume: str | None = typer.Option(
+        None, "--resume", "-r", help="Resume a paused or failed run by run-id."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing."),
     validate_only: bool = typer.Option(False, "--validate", help="Validate pipeline and exit."),
     status: str | None = typer.Option(
@@ -1117,7 +1274,10 @@ def run(
     strict: bool = typer.Option(
         False,
         "--strict",
-        help="Force eager session construction for pool-uncertain steps.",
+        help=(
+            "Force eager session construction for pool-uncertain steps. "
+            "With --validate, also reject step config keys the step type does not read."
+        ),
     ),
     explain: bool = typer.Option(
         False,
@@ -1141,7 +1301,8 @@ def run(
     instructions: str | None = typer.Option(
         None,
         "--instructions",
-        help="With --resume: instructions prepended to the dispatches that run.",
+        help="With --resume: instructions prepended to the dispatches that run. "
+        "On a parent-conflict pause: the ruling, for that loop only.",
     ),
     new_run_id: str | None = typer.Option(
         None,
@@ -1149,9 +1310,54 @@ def run(
         help="Create the run under this id (letters, digits, '.', '_', '-'; max 128). "
         "Fails if it exists. Not with --resume.",
     ),
+    replay: bool = typer.Option(
+        False,
+        "--replay",
+        hidden=True,
+        help="Mark the run as a `sq replay` experiment so observed-run stats leave it out.",
+    ),
+    pause_hook: bool = typer.Option(
+        True,
+        "--pause-hook/--no-pause-hook",
+        help="Start pipeline.on_pause_command when the run ends paused (default on).",
+    ),
+    max_cost: float | None = typer.Option(
+        None,
+        "--max-cost",
+        callback=_check_max_cost,
+        help="Dollar cap for this run; overrides the pipeline's max_cost_usd and "
+        "pipeline.max_cost_usd. On --resume it replaces the run's cap.",
+    ),
+    io_dir: Path | None = typer.Option(
+        None,
+        "--io-dir",
+        callback=_check_io_dir,
+        help="Absolute directory that dispatch steps' prompt_files, reply_file and "
+        "delivered_prompt_file resolve against, instead of the working directory.",
+    ),
+    producer_only: bool = typer.Option(
+        False,
+        "--producer-only",
+        help="Run only the pipeline's producer step, without its review, then stop.",
+    ),
+    until: str | None = typer.Option(
+        None,
+        UNTIL_FLAG,
+        metavar="STEP",
+        help="Run the pipeline's top-level steps up to and including STEP, then stop.",
+    ),
 ) -> None:
     """Execute, inspect, and manage pipeline runs."""
+    # Both are enforced by the SDK executor; a prompt-only run cannot honor them.
+    if max_cost is not None and prompt_only:
+        rprint("[red]Error: --max-cost cannot be combined with --prompt-only.[/red]")
+        raise typer.Exit(1)
+    if io_dir is not None and prompt_only:
+        rprint("[red]Error: --io-dir cannot be combined with --prompt-only.[/red]")
+        raise typer.Exit(1)
     # ---- mutual exclusivity validation ----
+    check_producer_only_flags(producer_only, from_step=from_step, item=item, flagged=flagged)
+    check_until_flags(until, producer_only=producer_only)
     check_item_flags(resume, item, decision, instructions, flagged)
     if resume is not None and new_run_id is not None:
         rprint("[red]Error: --resume and --run-id cannot be used together.[/red]")
@@ -1223,6 +1429,11 @@ def run(
         )
         raise typer.Exit(1)
 
+    # A resume runs where the run started, not where the shell is (#398).
+    resumed_run = step_done if step_done is not None else resume
+    if resumed_run is not None:
+        enter_run_directory(resumed_run)
+
     # ---- --step-done ----
     if step_done is not None:
         _handle_step_done(step_done, verdict)
@@ -1239,7 +1450,13 @@ def run(
             rprint("[red]Error: pipeline argument is required for --prompt-only.[/red]")
             raise typer.Exit(1)
         _handle_prompt_only_init(
-            _normalize_pipeline_arg(pipeline), target, model, param, verbosity=verbose
+            _normalize_pipeline_arg(pipeline),
+            target,
+            model,
+            param,
+            verbosity=verbose,
+            producer_only=producer_only,
+            until=until,
         )
         raise typer.Exit(0)
 
@@ -1273,7 +1490,7 @@ def run(
         except FileNotFoundError:
             rprint(f"[red]Error: Pipeline '{escape(str(pipeline))}' not found.[/red]")
             raise typer.Exit(1) from None
-        errors = validate_pipeline(definition)
+        errors = validate_pipeline(definition, strict=strict, cwd=os.getcwd())
         if not errors:
             rprint(f"[bright_green]Pipeline '{escape(str(definition.name))}' is valid.[/bright_green]")
             raise typer.Exit(0)
@@ -1300,7 +1517,7 @@ def run(
             rprint(f"[red]Error: Pipeline '{escape(str(pipeline))}' not found.[/red]")
             raise typer.Exit(1) from None
 
-        errors = validate_pipeline(definition)
+        errors = validate_pipeline(definition, cwd=os.getcwd())
         if errors:
             rprint(f"[red]Validation errors for '{escape(str(definition.name))}':[/red]")
             for err in errors:
@@ -1308,6 +1525,12 @@ def run(
             raise typer.Exit(1)
 
         params = _assemble_params(definition, target, model, param)
+        dry_selection = None
+        if producer_only:
+            dry_selection = apply_producer_only(definition, params)
+            check_code_branch(dry_selection, params, os.getcwd())
+            definition = dry_selection.definition
+        definition = apply_until(definition, params, until)
         # The same pre-run check a real run applies, so a typo'd alias or template
         # fails here instead of rendering a plan that cannot run (#175).
         try:
@@ -1316,6 +1539,7 @@ def run(
                 model_override=_extract_model_override(model, param),
                 params=params,
                 strict=strict,
+                cwd=os.getcwd(),
             )
         except ClassificationError as exc:
             rprint(f"[red]Error: Pipeline classification failed — {escape(str(exc))}[/red]")
@@ -1325,12 +1549,15 @@ def run(
         rprint(f"[bold]Params:[/bold] {escape(str(params))}")
         rprint("\n[bold]Steps:[/bold]")
         render_steps(definition.steps, params, ContextForgeClient(), cwd=os.getcwd())
+        if dry_selection is not None:
+            rprint(f"\n{escape(dry_run_line(dry_selection))}")
         raise typer.Exit(0)
 
     # ---- --resume --flagged (#248) ----
     if resume is not None and flagged:
         flagged_overrides: dict[str, object] = {}
         _apply_param_overrides(flagged_overrides, param)  # rejects reserved keys
+        _set_run_options(flagged_overrides, max_cost, io_dir)
         handle_flagged_resume(resume, instructions, model, flagged_overrides, strict, _run_pipeline_sdk)
 
     # ---- --resume --item (slice 197 D8) ----
@@ -1338,6 +1565,7 @@ def run(
         assert decision is not None  # check_item_flags
         overrides: dict[str, object] = {}
         _apply_param_overrides(overrides, param)  # rejects reserved keys
+        _set_run_options(overrides, max_cost, io_dir)
         handle_item_resume(
             resume, item, decision, instructions, model, overrides, strict, _run_pipeline_sdk
         )
@@ -1363,6 +1591,7 @@ def run(
             raise typer.Exit(0)
         resume_iteration = _resolve_resume_iteration(state_mgr, resume, resume_from)
         resume_params = _resume_params(state, definition, resume_from, decision, instructions)
+        _set_run_options(resume_params, max_cost, io_dir)
 
         resume_model = model or str(state.params.get("model")) if state.params.get("model") else model
 
@@ -1399,8 +1628,7 @@ def run(
             rprint(f"Resume with: [bold]sq run --resume {escape(str(run_id))}[/bold]")
             raise typer.Exit(1) from None
 
-        _display_result(result)
-        raise typer.Exit(_exit_code(result))
+        _finish_run(result, pause_hook, state.producer_only)
 
     # ---- standard execution ----
     assert pipeline is not None  # guarded above
@@ -1413,14 +1641,26 @@ def run(
         raise typer.Exit(1) from None
 
     params = _assemble_params(definition, target, model, param)
+    _set_run_options(params, max_cost, io_dir)
+    stop_record = None
+    if producer_only:
+        selection = apply_producer_only(definition, params)
+        check_code_branch(selection, params, os.getcwd())
+        definition = selection.definition
+        stop_record = producer_only_record(selection)
+    definition = apply_until(definition, params, until)
 
     # Implicit resume detection
     state_mgr = StateManager()
     if sys.stdin.isatty():
         match = state_mgr.find_matching_run(_run_record_identity(pipeline)[0], params, status="paused")
         if match is not None:
-            if typer.confirm(f"Found a paused run ({match.run_id}). Resume?", default=True):
-                implicit_from = state_mgr.first_unfinished_step(match.run_id, definition)
+            implicit_from = state_mgr.first_unfinished_step(match.run_id, definition)
+            if implicit_from is not None and match.paused_on_parent_conflict(implicit_from):
+                _confirm_new_run_over_conflict(match)
+            elif typer.confirm(f"Found a paused run ({match.run_id}). Resume?", default=True):
+                implicit_params = dict(match.params)
+                _set_run_options(implicit_params, max_cost, io_dir)
                 if implicit_from is not None:
                     implicit_iteration = _resolve_resume_iteration(
                         state_mgr, match.run_id, implicit_from
@@ -1432,7 +1672,7 @@ def run(
                                     definition,
                                     _run_pipeline_sdk(
                                         match.load_target,
-                                        dict(match.params),
+                                        implicit_params,
                                         model_override=model,
                                         run_id=match.run_id,
                                         from_step=implicit_from,
@@ -1445,7 +1685,7 @@ def run(
                                     definition,
                                     _run_pipeline(
                                         match.load_target,
-                                        dict(match.params),
+                                        implicit_params,
                                         model_override=model,
                                         run_id=match.run_id,
                                         from_step=implicit_from,
@@ -1457,8 +1697,7 @@ def run(
                         rprint(f"Resume with: [bold]sq run --resume {escape(str(match.run_id))}[/bold]")
                         raise typer.Exit(1) from None
 
-                    _display_result(result)
-                    raise typer.Exit(_exit_code(result))
+                    _finish_run(result, pause_hook, match.producer_only)
 
     # Fresh run
     try:
@@ -1471,6 +1710,7 @@ def run(
                 from_step=from_step,
                 strict=strict,
                 new_run_id=new_run_id,
+                replay=replay,
             ),
         )
     except FileNotFoundError:
@@ -1487,5 +1727,4 @@ def run(
         rprint("Resume with: [bold]sq run --resume <run-id>[/bold]")
         raise typer.Exit(1) from None
 
-    _display_result(result)
-    raise typer.Exit(_exit_code(result))
+    _finish_run(result, pause_hook, stop_record)

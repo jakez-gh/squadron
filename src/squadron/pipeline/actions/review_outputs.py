@@ -9,10 +9,13 @@ bug in the writer, never an absent value.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import cast
 
+from squadron.pipeline.actions import ActionType
 from squadron.pipeline.models import ActionResult
+from squadron.review.persistence import SliceInfo
 
 
 class ReviewOutputKey(StrEnum):
@@ -28,6 +31,7 @@ class ReviewOutputKey(StrEnum):
     REVIEW_FILE = "review_file"
     REVIEW_FILES = "review_files"
     UNSAVED_PARTS = "unsaved_parts"
+    CONTEXT_FILES = "context_files"
 
 
 #: Per-finding key naming the part file a multi-part finding came from.
@@ -53,6 +57,14 @@ def _optional_str(mapping: dict[str, object], key: str) -> str | None:
     if not isinstance(value, str):
         raise TypeError(f"review output '{key}' must be a str, got {type(value).__name__}")
     return value
+
+
+def latest_review(results: Sequence[ActionResult]) -> ActionResult | None:
+    """The last ``review`` action result in *results*, or ``None``."""
+    for result in reversed(results):
+        if result.action_type == ActionType.REVIEW:
+            return result
+    return None
 
 
 def review_response(result: ActionResult) -> str:
@@ -81,11 +93,35 @@ def review_file(result: ActionResult) -> str | None:
     return _optional_str(result.outputs, ReviewOutputKey.REVIEW_FILE)
 
 
+def review_files(result: ActionResult) -> list[str]:
+    """Every saved review artifact: ``REVIEW_FILES``, else ``[REVIEW_FILE]``, else ``[]``."""
+    if ReviewOutputKey.REVIEW_FILES in result.outputs:
+        return _str_list(result.outputs[ReviewOutputKey.REVIEW_FILES], ReviewOutputKey.REVIEW_FILES)
+    single = review_file(result)
+    return [single] if single is not None else []
+
+
 def unsaved_parts(result: ActionResult) -> list[str]:
     """Input paths of parts whose review could not be saved; ``[]`` when absent."""
     if ReviewOutputKey.UNSAVED_PARTS not in result.outputs:
         return []
     return _str_list(result.outputs[ReviewOutputKey.UNSAVED_PARTS], ReviewOutputKey.UNSAVED_PARTS)
+
+
+def build_context_files(against: str | None, slice_info: SliceInfo) -> list[str]:
+    """The parent documents of a reviewed file: *against*, architecture, slice plan.
+
+    Project-relative, in that order, without empty entries or duplicates (slice 268 D6).
+    """
+    candidates = (against, slice_info["arch_file"], slice_info.get("slice_plan_file"))
+    return list(dict.fromkeys(path for path in candidates if path))
+
+
+def review_context_files(result: ActionResult) -> list[str] | None:
+    """The reviewed file's parent documents, or ``None`` when the review recorded none."""
+    if ReviewOutputKey.CONTEXT_FILES not in result.outputs:
+        return None
+    return _str_list(result.outputs[ReviewOutputKey.CONTEXT_FILES], ReviewOutputKey.CONTEXT_FILES)
 
 
 def finding_input_file(finding: dict[str, object]) -> str | None:

@@ -9,22 +9,22 @@ import typer
 from dotenv import load_dotenv
 
 from squadron.cli.commands.auth import auth_app
+from squadron.cli.commands.benchmark import benchmark_app
 from squadron.cli.commands.branch_run import branch_run
 from squadron.cli.commands.commit_run import commit_run
 from squadron.cli.commands.config import config_app
 from squadron.cli.commands.dispatch_run import dispatch_run
 from squadron.cli.commands.doctor import doctor
 from squadron.cli.commands.events import events_app
-from squadron.cli.commands.history import history
+from squadron.cli.commands.fix_prompt_run import fix_prompt_run
 from squadron.cli.commands.install import install_commands, uninstall_commands
-from squadron.cli.commands.list import agents_app
-from squadron.cli.commands.message import message
 from squadron.cli.commands.metrology import metrology_app
 from squadron.cli.commands.models import models_app
+from squadron.cli.commands.onboard import onboard_app
+from squadron.cli.commands.param_parsing import STRAY_PARAM_COMMAND
 from squadron.cli.commands.pipelines import pipelines_app
 from squadron.cli.commands.pools import pools_app
 from squadron.cli.commands.pr import pr_app
-from squadron.cli.commands.probe import probe
 from squadron.cli.commands.replay import replay_app
 from squadron.cli.commands.review import review_app
 
@@ -35,16 +35,12 @@ from squadron.cli.commands.review_pr import (
 )
 from squadron.cli.commands.run import run as run_command
 from squadron.cli.commands.runs import runs_app
-from squadron.cli.commands.serve import serve
 from squadron.cli.commands.setup import setup
-from squadron.cli.commands.shutdown import shutdown
 from squadron.cli.commands.skills import skills_app
-from squadron.cli.commands.spawn import spawn
-from squadron.cli.commands.squash_run import squash_run
 from squadron.cli.commands.stats import stats_app
 from squadron.cli.commands.summary_instructions import summary_instructions
 from squadron.cli.commands.summary_run import summary_run
-from squadron.cli.commands.task import task
+from squadron.cli.commands.tools import tools
 
 app = typer.Typer(
     name="squadron",
@@ -52,13 +48,6 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
-app.command("serve")(serve)
-app.command("spawn")(spawn)
-app.add_typer(agents_app, name="agents")
-app.command("task")(task)
-app.command("message")(message)
-app.command("history")(history)
-app.command("shutdown")(shutdown)
 app.add_typer(review_app, name="review")
 app.add_typer(models_app, name="models")
 app.add_typer(pools_app, name="pools")
@@ -73,10 +62,11 @@ app.add_typer(events_app, name="events")
 app.add_typer(pr_app, name="pr")
 app.add_typer(stats_app, name="stats")
 app.add_typer(replay_app, name="replay")
-app.command("run")(run_command)
-app.command("probe")(probe)
+app.add_typer(benchmark_app, name="benchmark")
+app.add_typer(onboard_app, name="onboard")
+app.command("run", **STRAY_PARAM_COMMAND)(run_command)
 app.command("doctor")(doctor)
-app.command("squash")(squash_run)
+app.command("tools")(tools)
 app.command("setup")(setup)
 app.command("install-commands")(install_commands)
 app.command("uninstall-commands")(uninstall_commands)
@@ -84,6 +74,7 @@ app.command("_summary-instructions", hidden=True)(summary_instructions)
 app.command("_summary-run", hidden=True)(summary_run)
 app.command("_dispatch-run", hidden=True)(dispatch_run)
 app.command("_commit", hidden=True)(commit_run)
+app.command("_fix-prompt", hidden=True)(fix_prompt_run)
 app.command("_branch", hidden=True)(branch_run)
 
 

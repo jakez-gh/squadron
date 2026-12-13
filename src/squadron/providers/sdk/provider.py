@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny, ToolPermissionContext
 
 from squadron.core.models import AgentConfig, Effort
 from squadron.logging import get_logger
 from squadron.providers.base import ProviderCapabilities, ProviderType
-from squadron.providers.sdk.settings import sdk_settings_options
+from squadron.providers.sdk.settings import SDK_MAX_BUFFER_BYTES, sdk_settings_options
 from squadron.providers.sdk.tool_names import translate_tool_names
 
 if TYPE_CHECKING:
@@ -19,9 +19,26 @@ _log = get_logger("squadron.providers.sdk.provider")
 
 # Default permission mode for programmatic agents — interactive mode hangs.
 _DEFAULT_PERMISSION_MODE = "acceptEdits"
+# Asks `can_use_tool` about every tool call; used for a step that declared no tools (#299).
+_TOOL_LESS_PERMISSION_MODE = "default"
+# CLI flag (no value): use only MCP servers passed with --mcp-config, and squadron
+# passes none. Applied whenever a step declares its tool list.
+_NO_AMBIENT_TOOL_SERVERS: dict[str, str | None] = {"strict-mcp-config": None}
 
 
-def _effort_options(effort: Effort | None) -> dict[str, object]:
+async def deny_every_tool(
+    tool_name: str, tool_input: dict[str, object], context: ToolPermissionContext
+) -> PermissionResultDeny:
+    """``can_use_tool`` callback for a step that declared ``allowed_tools: []`` (#299).
+
+    With an empty tool list the model has nothing to call, so reaching here means the
+    isolation leaked. Deny the call so nothing runs unchecked, and say so at ERROR.
+    """
+    _log.error("tool-less SDK step was offered tool %r; denied (isolation leak)", tool_name)
+    return PermissionResultDeny(message="This step runs without tools.")
+
+
+def sdk_effort_options(effort: Effort | None) -> dict[str, object]:
     """``ClaudeAgentOptions`` entries for ``effort`` (slice 931 D1).
 
     ``none`` has no SDK effort level; it disables thinking instead. Every other level is
@@ -48,6 +65,7 @@ class ClaudeSDKProvider:
             supports_system_prompt=True,
             supports_streaming=True,
             applies_effort=True,
+            honors_empty_tools=True,
         )
 
     async def create_agent(self, config: AgentConfig) -> ClaudeSDKAgent:
@@ -90,10 +108,15 @@ class ClaudeSDKProvider:
             # grow, and drifts silently when nobody does.
             kwargs["tools"] = translated
             kwargs["allowed_tools"] = translated
+            # `tools` only limits the built-in set. Without this the CLI still loads
+            # every MCP server and claude.ai connector the user has (mail, drive,
+            # calendar), which a bypass-permissions step could call, and whose
+            # definitions cost about 55k tokens of context on every turn.
+            kwargs["extra_args"] = dict(_NO_AMBIENT_TOOL_SERVERS)
         if config.cwd is not None:
             kwargs["cwd"] = config.cwd
         # Auto-memory is an explicit per-path choice (slice 932 D11), always
-        # applied; setting_sources only when given (sq serve callers may pass None).
+        # applied; setting_sources only when given (a caller may leave it None).
         settings = sdk_settings_options(
             config.setting_sources or [],
             auto_memory=config.auto_memory,
@@ -102,16 +125,25 @@ class ClaudeSDKProvider:
         kwargs["env"] = settings["env"]
         if config.setting_sources is not None:
             kwargs["setting_sources"] = settings["setting_sources"]
+        if config.claude_settings:
+            kwargs["settings"] = config.claude_settings
 
+        # A tool-less step is not auto-approved (#299): the default mode asks
+        # `can_use_tool` about every call, and that callback denies them all.
+        tool_less = config.allowed_tools == []
+        if tool_less:
+            kwargs["can_use_tool"] = deny_every_tool
+        default_mode = _TOOL_LESS_PERMISSION_MODE if tool_less else _DEFAULT_PERMISSION_MODE
         kwargs["permission_mode"] = (
-            config.permission_mode if config.permission_mode is not None else _DEFAULT_PERMISSION_MODE
+            config.permission_mode if config.permission_mode is not None else default_mode
         )
 
         hooks = config.credentials.get("hooks")
         if hooks is not None:
             kwargs["hooks"] = hooks
 
-        kwargs.update(_effort_options(config.effort))
+        kwargs.update(sdk_effort_options(config.effort))
+        kwargs["max_buffer_size"] = SDK_MAX_BUFFER_BYTES
 
         options = ClaudeAgentOptions(**kwargs)  # type: ignore[arg-type]
         mode = config.credentials.get("mode", "query")

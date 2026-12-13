@@ -87,6 +87,8 @@ class AgentConfig(BaseModel):
     # caller (slice 382, design D1).
     convention_root: str | None = None
     setting_sources: list[str] | None = None  # SDK agents: e.g. ["project"]
+    # SDK agents: inline settings JSON passed as `--settings` (pipeline.claude_settings).
+    claude_settings: str | None = None
     # SDK agents: True only on pipeline paths (pipeline.auto_memory)
     auto_memory: bool = False
     # SDK and API agents: tool whitelist. Note the vocabularies differ — SDK names
@@ -130,7 +132,7 @@ def describe_system_prompt(config: AgentConfig) -> SystemPromptMode:
 
 SETTING_SOURCES_NON_SDK = "n/a (non-SDK)"
 SETTING_SOURCES_NONE = "none"
-# Only `sq serve` agents can still reach the SDK with None (slice 932 D10).
+# A caller that leaves setting_sources unset reaches the SDK with None (slice 932 D10).
 SETTING_SOURCES_CLI_DEFAULT = "cli default"
 
 

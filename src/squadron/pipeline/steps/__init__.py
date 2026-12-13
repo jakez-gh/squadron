@@ -37,7 +37,8 @@ class StepTypeName(StrEnum):
     DEVLOG = "devlog"
     GATE = "gate"
     BRANCH = "branch"
-    SQUASH = "squash"
+    COMMIT = "commit"
+    FIX = "fix"
 
 
 # Module-level registry: step type name -> StepType instance
@@ -83,15 +84,16 @@ def bootstrap_step_types() -> None:
     # Import for side effect: each module calls register_step_type on import.
     import squadron.pipeline.steps.branch  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.collection  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    import squadron.pipeline.steps.commit  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.compact  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.devlog  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.dispatch  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.fan_out  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    import squadron.pipeline.steps.fix  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.gate  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.loop  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.phase  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.review  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    import squadron.pipeline.steps.squash  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import squadron.pipeline.steps.summary  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
     _bootstrapped = True

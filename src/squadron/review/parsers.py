@@ -19,6 +19,7 @@ from squadron.review.models import (
     Verdict,
     VerdictSource,
 )
+from squadron.review.parts import VERDICT_RANK
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,9 @@ _FINDING_RE = re.compile(
 # tag would otherwise pick up "Some detail." on the following line).
 _CATEGORY_RE = re.compile(r"^category:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _LOCATION_RE = re.compile(r"^location:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+_CONFLICTS_WITH_RE = re.compile(r"^conflicts-with:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+# conflicts-with: values that name no file (slice 438 D1), compared lowercased.
+_NO_CONFLICT_VALUES = frozenset({"", "-", "none"})
 # Existing file_ref pattern: -> path/to/file.py:123
 _FILE_REF_RE = re.compile(r"^->\s*(.+)$", re.MULTILINE)
 
@@ -143,13 +147,13 @@ def _extract_verdict(text: str) -> Verdict:
     return _VERDICT_MAP.get(keyword, Verdict.UNKNOWN)
 
 
-def _verdict_from_findings(findings: list[ReviewFinding]) -> Verdict:
+def verdict_from_findings(findings: list[ReviewFinding]) -> Verdict:
     """Derive a verdict from parsed finding severities (#28).
 
     Most-severe-wins over the severity vocabulary the findings already
     carry: any FAIL yields FAIL, any CONCERN yields CONCERNS, otherwise
-    PASS. Used only to recover a verdict the summary parse lost — never to
-    override one the model actually stated.
+    PASS. Used to recover a verdict the summary parse lost (#28) and as the
+    floor under a stated one: a stated verdict milder than this is raised to it (#408).
 
     NOTE and PASS findings do not raise the verdict: a review that recorded
     only observations passed, and treating a NOTE as a concern would invent
@@ -284,23 +288,33 @@ def location_path(location: str) -> str | None:
 _LOCATION_LINE_RE = re.compile(r"^[^:#<>\s][^:#\s]*:(\d+)(?:-(\d+))?(?:\s|$)")
 
 
-def location_line(location: str) -> int | None:
-    """The last line number a location cites, or None when it cites none.
+def location_span(location: str) -> tuple[int, int] | None:
+    """The first and last line a location cites, or None when it cites none.
 
-    ``path:42`` yields 42 and ``path:42-50`` yields 50 — the last cited line
-    is the one that must exist for the range to be real. A ``path#symbol``
-    anchor, a bare ``path``, and the UNVERIFIED_LOCATION sentinel are
-    whole-file citations and yield None.
-
-    A sibling of :func:`location_path`, which is unchanged: the
-    findings-addressed gate depends on its exact contract.
+    ``path:42`` yields ``(42, 42)`` and ``path:42-50`` yields ``(42, 50)``. A
+    ``path#symbol`` anchor, a bare ``path``, and the UNVERIFIED_LOCATION sentinel
+    are whole-file citations and yield None.
     """
     if location == UNVERIFIED_LOCATION:
         return None
     match = _LOCATION_LINE_RE.match(location)
     if match is None:
         return None
-    return int(match.group(2) or match.group(1))
+    first = int(match.group(1))
+    return first, int(match.group(2) or first)
+
+
+def location_line(location: str) -> int | None:
+    """The last line number a location cites, or None when it cites none.
+
+    ``path:42`` yields 42 and ``path:42-50`` yields 50 — the last cited line
+    is the one that must exist for the range to be real.
+
+    A sibling of :func:`location_path`, which is unchanged: the
+    findings-addressed gate depends on its exact contract.
+    """
+    span = location_span(location)
+    return None if span is None else span[1]
 
 
 def _check_diff_membership(
@@ -457,9 +471,10 @@ def _check_cited_paths(
                 finding.location_verified = False
             continue
 
-        line = location_line(finding.location)
-        if line is None:
+        span = location_span(finding.location)
+        if span is None:
             continue  # whole-file citation: nothing to bounds-check
+        first, line = span
 
         count, reason = _count_lines(cwd, resolved)
         if count is None:
@@ -474,7 +489,9 @@ def _check_cited_paths(
             )
             continue
 
-        if line > count:
+        # A range that starts in the file and ends one line past it is a "to end of file"
+        # span counted as newlines + 1: sloppy, not a phantom citation (#196).
+        if line > count and not (first <= count and line == count + 1):
             logger.warning(
                 "Finding F%03d (%r) in %s review cites line %d of %r, which has only %d line(s).",
                 index,
@@ -540,10 +557,10 @@ _SECTION_HEADING_FUSION_RE = re.compile(r"#{1,6}[ \t]+(Summary|Findings)(?=\S)",
 # misdirecting a match into a later finding's severity word.
 _VERDICT_FUSION_RE = re.compile(r"\b(PASS|CONCERNS|FAIL)(?=[A-Za-z])", re.IGNORECASE)
 
-# A category:/location: tag fused to the preceding prose (no line break
-# separating a finding's title from its tags). _CATEGORY_RE/_LOCATION_RE are
-# '^...$' MULTILINE and need this break to find the tag at all.
-_TAG_FUSION_RE = re.compile(r"(?<=\S)(category:|location:)", re.IGNORECASE)
+# A category:/location:/conflicts-with: tag fused to the preceding prose (no line
+# break separating a finding's title from its tags). The tag regexes are '^...$'
+# MULTILINE and need this break to find the tag at all.
+_TAG_FUSION_RE = re.compile(r"(?<=\S)(category:|location:|conflicts-with:)", re.IGNORECASE)
 
 # Trap 3's companion: once an anchor '#' is correctly left alone (not treated
 # as a heading), the anchor's kebab-case slug still runs directly into the
@@ -767,6 +784,25 @@ def _locate_section(text: str, name: str) -> tuple[int, int] | None:
     return None
 
 
+def _conflict_path(raw: str, *, finding_title: str) -> str | None:
+    """The file a ``conflicts-with:`` value names, without any line or anchor.
+
+    Returns None for an empty or "no conflict" value, and (with a WARNING) for a
+    value that does not read as a path.
+    """
+    value = raw.strip()
+    if value.lower() in _NO_CONFLICT_VALUES:
+        return None
+    path = location_path(value)
+    if path is None:
+        logger.warning(
+            "Finding %r has an unreadable conflicts-with value %r; ignoring the tag.",
+            finding_title,
+            raw,
+        )
+    return path
+
+
 def _extract_findings(
     text: str,
     *,
@@ -835,6 +871,13 @@ def _extract_findings(
             raw_location = loc_match.group(1).strip()
             body = _LOCATION_RE.sub("", body).strip()
 
+        # Extract conflicts-with tag and strip from description
+        conflicts_with: str | None = None
+        conflict_match = _CONFLICTS_WITH_RE.search(body)
+        if conflict_match:
+            conflicts_with = _conflict_path(conflict_match.group(1), finding_title=title)
+            body = _CONFLICTS_WITH_RE.sub("", body).strip()
+
         # Extract file_ref from -> pattern
         file_ref: str | None = None
         ref_match = _FILE_REF_RE.search(body)
@@ -864,6 +907,7 @@ def _extract_findings(
                 file_ref=file_ref,
                 category=category,
                 location=location,
+                conflicts_with=conflicts_with,
             )
         )
     counts = FindingScanCounts(
@@ -985,7 +1029,7 @@ def parse_review_output(
         # No provenance to record: the verdict is the caller's, not the parser's.
         verdict_source = None
     elif verdict is Verdict.UNKNOWN and findings:
-        derived = _verdict_from_findings(findings)
+        derived = verdict_from_findings(findings)
         logger.warning(
             "%s review (model=%s) parsed %d finding(s) but no usable "
             "'## Summary' verdict; deriving %s from finding severities. "
@@ -1034,6 +1078,23 @@ def parse_review_output(
             degraded=True,
             raw_output=raw_output,
         )
+
+    # The recorded verdict is never milder than the worst finding (#408). Cheap
+    # reviewers tag findings one by one, then write a softer summary line; taken as
+    # written, that passes a gate with a FAIL finding open.
+    stated_verdict: Verdict | None = None
+    worst = verdict_from_findings(findings)
+    if verdict_source is VerdictSource.STATED and VERDICT_RANK[worst] > VERDICT_RANK[verdict]:
+        logger.warning(
+            "%s review (model=%s) stated verdict %s, milder than its worst finding; recording %s.",
+            template_name,
+            model,
+            verdict.value,
+            worst.value,
+        )
+        stated_verdict = verdict
+        verdict = worst
+        verdict_source = VerdictSource.DERIVED
 
     mismatch = verdict in (Verdict.CONCERNS, Verdict.FAIL) and not findings
     if mismatch:
@@ -1087,6 +1148,7 @@ def parse_review_output(
         model=model,
         fallback_used=fallback_used,
         verdict_source=verdict_source,
+        stated_verdict=stated_verdict,
         score=score,
         criteria=criteria,
         summary_section_located=summary_section_located,

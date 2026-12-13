@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -14,10 +15,12 @@ import pytest
 from squadron.core.models import Effort
 from squadron.pipeline.actions.protocol import Action
 from squadron.pipeline.actions.review import ReviewAction
+from squadron.pipeline.control_params import PARENT_CONFLICT_RULING
+from squadron.pipeline.failure_kind import FAILURE_KIND_KEY, FailureKind
 from squadron.pipeline.models import ActionContext
 from squadron.pipeline.resolver import ModelResolutionError, ModelResolver, ResolvedModel
 from squadron.pipeline.usage_capture import UsageCapture
-from squadron.providers.base import ProfileName
+from squadron.providers.base import ProfileName, ProviderCapabilities
 from squadron.review.models import (
     ReviewFinding,
     ReviewResult,
@@ -265,6 +268,33 @@ class TestReviewScoreThreading:
 
 
 class TestReviewModelResolution:
+    @pytest.mark.asyncio
+    @patch(f"{_P}.save_review_result", return_value=Path("/tmp/reviews/review.md"))
+    @patch(f"{_P}.run_review_with_profile")
+    @patch(f"{_P}.get_template")
+    @patch(f"{_P}.load_all_templates")
+    async def test_alias_resolution_stays_on_the_loop_thread(
+        self,
+        mock_load: MagicMock,
+        mock_get_template: MagicMock,
+        mock_run_review: MagicMock,
+        mock_save: MagicMock,
+    ) -> None:
+        # resolve_full can fire the pool-selection callback, which rewrites the run state
+        # file; off the loop it could interleave with the heartbeat's write and lose one.
+        mock_get_template.return_value = _mock_template()
+        mock_run_review.return_value = _make_review_result()
+        threads: list[threading.Thread] = []
+
+        def record_thread(*_args: object, **_kwargs: object) -> ResolvedModel:
+            threads.append(threading.current_thread())
+            return ResolvedModel("claude-sonnet-4-20250514", None)
+
+        ctx = _make_context(params={"template": "code", "model": "opus"})
+        ctx.resolver.resolve_full.side_effect = record_thread  # type: ignore[attr-defined]
+        await ReviewAction().execute(ctx)
+        assert threads == [threading.main_thread()]
+
     @pytest.mark.asyncio
     @patch(f"{_P}.save_review_result", return_value=Path("/tmp/reviews/review.md"))
     @patch(f"{_P}.run_review_with_profile")
@@ -1729,6 +1759,55 @@ class TestReviewUsageRecord:
     @patch(f"{_P}.run_review_with_profile")
     @patch(f"{_P}.get_template")
     @patch(f"{_P}.load_all_templates")
+    async def test_review_result_stamps_the_effort_sent(
+        self,
+        mock_load: MagicMock,
+        mock_get_template: MagicMock,
+        mock_run_review: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        from squadron.pipeline.usage_capture import EFFORT_SENT_KEY
+
+        review = _make_review_result()
+        review.effort = Effort.high
+        mock_get_template.return_value = _mock_template()
+        mock_run_review.return_value = review
+
+        result = await ReviewAction().execute(_make_context(cwd=str(tmp_path)))
+
+        assert result.metadata[EFFORT_SENT_KEY] == "high"
+
+    @pytest.mark.asyncio
+    @patch(f"{_P}.effort_sent_by_profile", return_value=Effort.xhigh)
+    @patch(f"{_P}.run_review_with_profile")
+    @patch(f"{_P}.get_template")
+    @patch(f"{_P}.load_all_templates")
+    async def test_failed_review_without_telemetry_stamps_the_effort_sent(
+        self,
+        mock_load: MagicMock,
+        mock_get_template: MagicMock,
+        mock_run_review: MagicMock,
+        mock_effort: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        from squadron.pipeline.usage_capture import EFFORT_SENT_KEY
+        from squadron.providers.base import USAGE_KEY
+        from squadron.providers.errors import ProviderError
+
+        (tmp_path / "project-documents/user/reviews").mkdir(parents=True)
+        mock_get_template.return_value = _mock_template()
+        mock_run_review.side_effect = ProviderError(_PROVIDER_FAILURE)
+
+        result = await ReviewAction().execute(_make_context(cwd=str(tmp_path)))
+
+        assert result.success is False
+        assert USAGE_KEY not in result.metadata
+        assert result.metadata[EFFORT_SENT_KEY] == "xhigh"
+
+    @pytest.mark.asyncio
+    @patch(f"{_P}.run_review_with_profile")
+    @patch(f"{_P}.get_template")
+    @patch(f"{_P}.load_all_templates")
     async def test_missing_capture_is_a_clear_error(
         self,
         mock_load: MagicMock,
@@ -1832,3 +1911,106 @@ class TestReviewProfileCascade:
         ctx, profile = await self._run({"profile": "openai"}, "openrouter", "local", monkeypatch)
         assert profile == "openai"
         assert ctx.resolver.resolve_full.call_args.kwargs["profile_source"] is True
+
+
+class TestReviewToolIsolation:
+    """`allowed_tools: []` on a review step refuses a provider that brings its own tools (#306)."""
+
+    @pytest.mark.asyncio
+    @patch(f"{_P}.run_review_with_profile")
+    @patch(f"{_P}.get_template")
+    @patch(f"{_P}.load_all_templates")
+    async def test_provider_that_cannot_drop_its_tools_fails_before_the_model_call(
+        self,
+        mock_load: MagicMock,
+        mock_get_template: MagicMock,
+        mock_run_review: MagicMock,
+    ) -> None:
+        mock_get_template.return_value = _mock_template()
+        provider = MagicMock()
+        provider.capabilities = ProviderCapabilities(can_read_files=True, honors_empty_tools=False)
+        ctx = _make_context(params={"template": "code", "allowed_tools": [], "profile": "sdk"})
+
+        with patch("squadron.pipeline.actions.tool_support.get_provider", return_value=provider):
+            result = await ReviewAction().execute(ctx)
+
+        assert result.success is False
+        assert result.metadata[FAILURE_KIND_KEY] == FailureKind.TOOL_ISOLATION.value
+        assert "cannot run with none" in (result.error or "")
+        mock_run_review.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch(f"{_P}.save_review_result", return_value=Path("/tmp/reviews/review.md"))
+    @patch(f"{_P}.run_review_with_profile")
+    @patch(f"{_P}.get_template")
+    @patch(f"{_P}.load_all_templates")
+    async def test_provider_that_honors_an_empty_tool_list_runs_the_review(
+        self,
+        mock_load: MagicMock,
+        mock_get_template: MagicMock,
+        mock_run_review: MagicMock,
+        mock_save: MagicMock,
+    ) -> None:
+        mock_get_template.return_value = _mock_template()
+        mock_run_review.return_value = _make_review_result()
+        provider = MagicMock()
+        provider.capabilities = ProviderCapabilities(can_read_files=True, honors_empty_tools=True)
+        ctx = _make_context(params={"template": "code", "allowed_tools": [], "profile": "sdk"})
+
+        with patch("squadron.pipeline.actions.tool_support.get_provider", return_value=provider):
+            result = await ReviewAction().execute(ctx)
+
+        assert result.success is True
+        mock_run_review.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("params", "ruling"),
+    [
+        ({PARENT_CONFLICT_RULING: "The parent wins."}, "The parent wins."),
+        ({PARENT_CONFLICT_RULING: ""}, None),
+        ({}, None),
+    ],
+    ids=["ruling", "empty", "absent"],
+)
+@pytest.mark.asyncio
+@patch(f"{_P}.save_review_result", return_value=Path("/tmp/reviews/review.md"))
+@patch(f"{_P}.run_review_with_profile")
+@patch(f"{_P}.get_template")
+@patch(f"{_P}.load_all_templates")
+async def test_the_review_call_gets_the_parent_conflict_ruling(
+    mock_load: MagicMock,
+    mock_get_template: MagicMock,
+    mock_run_review: MagicMock,
+    mock_save: MagicMock,
+    params: dict[str, object],
+    ruling: str | None,
+) -> None:
+    mock_get_template.return_value = _mock_template()
+    mock_run_review.return_value = _make_review_result()
+
+    await ReviewAction().execute(_make_context(params={"template": "code", **params}))
+
+    assert mock_run_review.await_args is not None
+    assert mock_run_review.await_args.kwargs["ruling"] == ruling
+
+
+@pytest.mark.asyncio
+@patch(f"{_P}.save_review_result", return_value=Path("/tmp/reviews/review.md"))
+@patch(f"{_P}.run_review_with_profile")
+@patch(f"{_P}.get_template")
+@patch(f"{_P}.load_all_templates")
+async def test_a_tool_group_reaches_the_review_provider_as_concrete_names(
+    mock_load: MagicMock,
+    mock_get_template: MagicMock,
+    mock_run_review: MagicMock,
+    mock_save: MagicMock,
+) -> None:
+    mock_get_template.return_value = _mock_template()
+    mock_run_review.return_value = _make_review_result()
+    ctx = _make_context(params={"template": "code", "allowed_tools": ["read"]})
+
+    result = await ReviewAction().execute(ctx)
+
+    assert result.success is True
+    assert mock_run_review.call_args.kwargs["allowed_tools"] == ["read_file", "list_files", "grep"]

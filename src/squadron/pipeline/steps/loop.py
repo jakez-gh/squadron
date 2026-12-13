@@ -6,16 +6,39 @@ _execute_loop_body, mirroring the each and fan_out step patterns.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import cast
 
 from squadron.pipeline.actions.gate import GatePolicy, policy_contract
-from squadron.pipeline.loop_config import ExhaustBehavior, LoopCondition
+from squadron.pipeline.loop_config import (
+    PARENT_CONFLICT_KEY,
+    ExhaustBehavior,
+    LoopCondition,
+    ParentConflictBehavior,
+)
+from squadron.pipeline.loop_resolve import RESOLVE_KEY, RESOLVE_STEP_NAME
 from squadron.pipeline.models import StepConfig, ValidationError
 from squadron.pipeline.steps import StepTypeName, get_step_type, register_step_type
-from squadron.pipeline.steps.utils import unpack_inner_steps
+from squadron.pipeline.steps.utils import any_step_needs_context_forge, unpack_inner_steps
 
 _VERDICT_BEARING_ACTION_TYPES = frozenset({"review", "gate"})
 _COMMIT_ACTION_TYPE = "commit"
+_KNOWN_KEYS = frozenset(
+    {
+        "max",
+        "until",
+        "accept_if",
+        "skip_if_met",
+        "on_exhaust",
+        PARENT_CONFLICT_KEY,
+        "strategy",
+        "commit_each_iteration",
+        RESOLVE_KEY,
+        "steps",
+    }
+)
+# Resolve-step keys the loop sets itself (#287).
+_RESOLVE_OWNED_KEYS = ("prompt", "feedback")
 
 
 def _is_placeholder(value: object) -> bool:
@@ -39,6 +62,24 @@ def _validate_condition_field(value: object, field: str, step_type: str) -> list
     ]
 
 
+def _validate_choice(
+    value: object, field: str, choices: type[StrEnum], step_type: str
+) -> list[ValidationError]:
+    """An optional key whose value must be one of *choices*."""
+    if value is None:
+        return []
+    valid = [choice.value for choice in choices]
+    if value in valid:
+        return []
+    return [
+        ValidationError(
+            field=field,
+            message=f"'{field}' must be one of {valid}, got: {value!r}",
+            action_type=step_type,
+        )
+    ]
+
+
 class LoopStepType:
     """Step type for multi-step loop bodies with retry semantics.
 
@@ -51,6 +92,10 @@ class LoopStepType:
     def step_type(self) -> str:
         """Return the registered step-type name (``"loop"``)."""
         return StepTypeName.LOOP
+
+    @property
+    def known_keys(self) -> frozenset[str]:
+        return _KNOWN_KEYS
 
     def validate(self, config: StepConfig) -> list[ValidationError]:  # noqa: C901
         """Validate the loop step config and return any errors found."""
@@ -97,20 +142,12 @@ class LoopStepType:
                 )
             )
 
-        # on_exhaust: optional, must be a valid ExhaustBehavior value
-        on_exhaust_val = cfg.get("on_exhaust")
-        if on_exhaust_val is not None:
-            valid_exhaust = [b.value for b in ExhaustBehavior]
-            if on_exhaust_val not in valid_exhaust:
-                errors.append(
-                    ValidationError(
-                        field="on_exhaust",
-                        message=(
-                            f"'on_exhaust' must be one of {valid_exhaust}, got: {on_exhaust_val!r}"
-                        ),
-                        action_type=step_type,
-                    )
-                )
+        # on_exhaust / on_parent_conflict: optional, closed sets of values
+        for field, choices in (
+            ("on_exhaust", ExhaustBehavior),
+            (PARENT_CONFLICT_KEY, ParentConflictBehavior),
+        ):
+            errors.extend(_validate_choice(cfg.get(field), field, choices, step_type))
 
         # strategy: optional, must be a string (strategies implemented in slice 184)
         strategy_val = cfg.get("strategy")
@@ -134,6 +171,8 @@ class LoopStepType:
                     action_type=step_type,
                 )
             )
+
+        errors.extend(self._validate_resolve(cfg, step_type))
 
         # steps: required, non-empty list
         steps_val = cfg.get("steps")
@@ -174,6 +213,39 @@ class LoopStepType:
                     self._validate_commit_each_iteration(cast(list[object], steps_val), step_type)
                 )
 
+        return errors
+
+    def _validate_resolve(self, cfg: dict[str, object], step_type: str) -> list[ValidationError]:
+        """``resolve`` (#287): a dispatch config whose commit joins the loop's collapse."""
+        raw = cfg.get(RESOLVE_KEY)
+        if raw is None:
+            return []
+
+        def error(message: str) -> ValidationError:
+            return ValidationError(field=RESOLVE_KEY, message=message, action_type=step_type)
+
+        if not isinstance(raw, dict):
+            return [error(f"'{RESOLVE_KEY}' must be a mapping of dispatch keys")]
+        resolve_cfg = cast(dict[str, object], raw)
+        errors: list[ValidationError] = []
+        if cfg.get("commit_each_iteration") is not True:
+            errors.append(
+                error(
+                    f"'{RESOLVE_KEY}' requires 'commit_each_iteration: true': the "
+                    f"resolution is committed and collapsed with the loop's rounds"
+                )
+            )
+        dispatch_type = get_step_type(StepTypeName.DISPATCH)
+        for key in resolve_cfg:
+            if key in _RESOLVE_OWNED_KEYS:
+                errors.append(error(f"'{RESOLVE_KEY}' may not set '{key}'; the loop sets it"))
+            elif key not in dispatch_type.known_keys:
+                errors.append(error(f"'{RESOLVE_KEY}' has unknown dispatch key '{key}'"))
+        dispatch = StepConfig(
+            step_type=StepTypeName.DISPATCH, name=RESOLVE_STEP_NAME, config=resolve_cfg
+        )
+        for inner in dispatch_type.validate(dispatch):
+            errors.append(error(f"'{RESOLVE_KEY}.{inner.field}': {inner.message}"))
         return errors
 
     def _validate_inner_steps(
@@ -467,12 +539,20 @@ class LoopStepType:
             ]
         return []
 
+    def body_steps(self, config: StepConfig) -> list[StepConfig]:
+        """The steps each iteration runs."""
+        return self.inner_steps(config)
+
     def inner_steps(self, config: StepConfig) -> list[StepConfig]:
         raw: object = config.config.get("steps", [])
         if not isinstance(raw, list):
             return []
         raw_list = cast(list[object], raw)
         return unpack_inner_steps([cast(dict[str, object], s) for s in raw_list if isinstance(s, dict)])
+
+    def needs_context_forge(self, config: StepConfig) -> bool:
+        """A loop needs Context Forge when a step in its body does."""
+        return any_step_needs_context_forge(self.body_steps(config))
 
     def expand(self, config: StepConfig) -> list[tuple[str, dict[str, object]]]:
         """Return empty — executor handles iteration via _execute_loop_body."""

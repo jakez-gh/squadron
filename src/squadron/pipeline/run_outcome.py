@@ -21,6 +21,9 @@ from squadron.pipeline.actions.review_outputs import ReviewOutputKey
 from squadron.pipeline.executor import ExecutionStatus, resolve_placeholders
 from squadron.pipeline.failure_kind import (
     AGENT_QUESTION_KEY,
+    AGENT_REPLY_KEY,
+    AGENT_TEXT_KEY,
+    AWAITS_ANSWER_KINDS,
     FAILURE_KIND_KEY,
     USAGE_LIMIT_RESETS_AT_KEY,
     FailureKind,
@@ -28,7 +31,7 @@ from squadron.pipeline.failure_kind import (
 from squadron.pipeline.loader import load_pipeline
 from squadron.pipeline.models import PipelineDefinition
 from squadron.pipeline.run_wait import WaitOutcome
-from squadron.pipeline.state import RunState, StepState
+from squadron.pipeline.state import CheckpointState, RunState, StepState
 from squadron.pipeline.steps import StepTypeName
 
 _logger = logging.getLogger(__name__)
@@ -43,7 +46,9 @@ class CheckpointKind(StrEnum):
     INTERACTIVE_CHECKPOINT = "interactive_checkpoint"  # a checkpoint: prompt took exit
     AWAITS_HUMAN = "awaits_human"  # an action handed off to a person (e.g. a BLOCKED task)
     USAGE_LIMIT = "usage_limit"  # the account's usage limit is used up; resume after resets_at
-    AGENT_QUESTION = "agent_question"  # the agent ended on a question; resume with --instructions
+    AGENT_QUESTION = "agent_question"  # the agent stopped to wait; resume with --instructions
+    # A review says the document contradicts a parent file; answer with --instructions.
+    PARENT_CONFLICT = "parent_conflict"
     OTHER = "other"
 
 
@@ -67,7 +72,7 @@ def run_outcome(
         "reviews": _reviews(state),
     }
     if state.status == ExecutionStatus.PAUSED.value:
-        doc["checkpoint"] = _checkpoint(state, load_definition)
+        doc["checkpoint"] = checkpoint_document(state, load_definition)
     elif state.status == ExecutionStatus.FAILED.value:
         doc["failure"] = _failure(state)
     return doc
@@ -119,39 +124,75 @@ def _last_step(state: RunState, name: str | None, status: str) -> StepState | No
     return None
 
 
-def _checkpoint(state: RunState, load_definition: DefinitionLoader) -> dict[str, object]:
+def _paused_step(state: RunState) -> StepState | None:
+    """The step a paused run stopped at; ``None`` when the state is not paused."""
+    if state.status != ExecutionStatus.PAUSED.value:
+        return None
     recorded = state.checkpoint
-    step = _last_step(state, recorded.step if recorded else None, ExecutionStatus.PAUSED.value)
+    return _last_step(state, recorded.step if recorded else None, ExecutionStatus.PAUSED.value)
+
+
+def checkpoint_kind(state: RunState) -> CheckpointKind | None:
+    """Why *state* paused; ``None`` when it is not paused. Needs no pipeline loader."""
+    step = _paused_step(state)
+    return _checkpoint_kind(step, state.checkpoint) if step is not None else None
+
+
+def usage_limit_resets_at(state: RunState) -> str | None:
+    """When the usage limit behind a paused *state* resets (UTC ISO 8601), if it records one."""
+    step = _paused_step(state)
+    return _usage_limit_resets_at(step) if step is not None else None
+
+
+def checkpoint_document(state: RunState, load_definition: DefinitionLoader) -> dict[str, object]:
+    """The ``checkpoint`` object for a paused run; ``sq runs list --json`` reuses it (#303)."""
+    recorded = state.checkpoint
+    step = _paused_step(state)
+    kind = checkpoint_kind(state)
     is_loop = step is not None and step.step_type == StepTypeName.LOOP
+    # A parent-conflict pause records its own question, review and round: a pause
+    # before a round has no action results to read them from (slice 438 D5).
+    conflict = recorded if recorded is not None and recorded.parent_conflict else None
+    round_number = step.iteration if is_loop and step is not None else None
+    review_path = _review_file(step) if step is not None else None
+    question = _agent_question(step) if step is not None else None
+    if conflict is not None:
+        round_number = conflict.resume_round
+        review_path = conflict.review_file
+        question = conflict.question
     return {
-        "kind": _checkpoint_kind(step).value if step is not None else None,
+        "kind": kind.value if kind is not None else None,
         "step": step.step_name if step is not None else (recorded.step if recorded else None),
         "step_type": step.step_type if step is not None else None,
         "is_loop": is_loop if step is not None else None,
-        "round": step.iteration if is_loop and step is not None else None,
+        "round": round_number,
         "max_rounds": _max_rounds(state, step.step_name, load_definition)
         if is_loop and step is not None
         else None,
         "verdict": recorded.verdict if recorded else None,
-        "review_file": _review_file(step) if step is not None else None,
+        "review_file": review_path,
         "reason": recorded.reason if recorded else None,
         "paused_at": recorded.paused_at.isoformat() if recorded else None,
-        "resets_at": _usage_limit_resets_at(step) if step is not None else None,
-        "question": _agent_question(step) if step is not None else None,
+        "resets_at": usage_limit_resets_at(state),
+        "question": question,
+        "reply": _agent_metadata(step, AGENT_REPLY_KEY) if step is not None else None,
     }
 
 
-def _checkpoint_kind(step: StepState) -> CheckpointKind:
+def _checkpoint_kind(step: StepState, recorded: CheckpointState | None) -> CheckpointKind:
     actions = step.action_results
     kinds = {_metadata(a).get(FAILURE_KIND_KEY) for a in actions}
     if FailureKind.USAGE_LIMIT.value in kinds:
         return CheckpointKind.USAGE_LIMIT
-    if FailureKind.AGENT_QUESTION.value in kinds:
+    if kinds & AWAITS_ANSWER_KINDS:
         return CheckpointKind.AGENT_QUESTION
     if any(a.get("awaits_human") is True for a in actions):
         return CheckpointKind.AWAITS_HUMAN
     if any(_outputs(a).get("checkpoint") == "paused" for a in actions):
         return CheckpointKind.INTERACTIVE_CHECKPOINT
+    # Ahead of exhaustion: a conflict at the last round asks the Project Manager first.
+    if recorded is not None and recorded.parent_conflict:
+        return CheckpointKind.PARENT_CONFLICT
     if step.exhausted:
         return CheckpointKind.LOOP_EXHAUSTED
     return CheckpointKind.OTHER
@@ -168,10 +209,15 @@ def _usage_limit_resets_at(step: StepState) -> str | None:
 
 def _agent_question(step: StepState) -> str | None:
     """What the agent asked when it paused *step* by ending on a question (#249)."""
+    return _agent_metadata(step, AGENT_QUESTION_KEY)
+
+
+def _agent_metadata(step: StepState, key: str) -> str | None:
+    """The newest string an action of *step* stored under *key*: the question or whole reply."""
     for action in reversed(step.action_results):
-        question = _metadata(action).get(AGENT_QUESTION_KEY)
-        if isinstance(question, str):
-            return question
+        value = _metadata(action).get(key)
+        if isinstance(value, str):
+            return value
     return None
 
 
@@ -216,6 +262,13 @@ def _max_rounds(state: RunState, step_name: str, load_definition: DefinitionLoad
 
 
 def _failure(state: RunState) -> dict[str, object]:
+    if state.halt_message is not None:
+        return {
+            "kind": FailureKind.GIT_ENVIRONMENT.value,
+            "step": state.halt_step,
+            "message": state.halt_message,
+            "agent_text": None,
+        }
     step = _last_step(state, None, ExecutionStatus.FAILED.value)
     failed = (
         next((a for a in reversed(step.action_results) if a.get("success") is False), None)
@@ -225,8 +278,10 @@ def _failure(state: RunState) -> dict[str, object]:
     metadata = failed.get("metadata") if failed is not None else None
     kind = metadata.get(FAILURE_KIND_KEY) if isinstance(metadata, dict) else None  # type: ignore[union-attr]
     message = failed.get("error") if failed is not None else None
+    agent_text = metadata.get(AGENT_TEXT_KEY) if isinstance(metadata, dict) else None  # type: ignore[union-attr]
     return {
         "kind": kind if isinstance(kind, str) else None,
         "step": step.step_name if step is not None else None,
         "message": message if isinstance(message, str) else None,
+        "agent_text": agent_text if isinstance(agent_text, str) else None,
     }

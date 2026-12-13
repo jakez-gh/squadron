@@ -6,13 +6,16 @@ Parse `$ARGUMENTS` using this three-step procedure:
 
 1. **Scan** the argument string for known verbosity tokens at the tail end: `-v`, `-vv`, or `--verbose`.
 2. **Capture** any matched tokens as `<verbose_flags>` (e.g., `-v` or `-vv`). If none are present, `<verbose_flags>` is an empty string.
-3. **Remove** the matched tokens from the argument string. The remaining text is split: the first word becomes `<pipeline>`, the rest becomes `<target>`.
+3. **Remove** the matched tokens from the argument string.
+4. **Scan** the remaining text for the token `--producer-only`. If present, capture it as `<producer_flag>` and remove it; otherwise `<producer_flag>` is an empty string.
+
+The remaining text is split: the first word becomes `<pipeline>`, the rest becomes `<target>`.
 
 If the pipeline name is missing after stripping verbosity tokens, show the usage below and stop.
 
 **Usage:**
 ```
-/sq:run <pipeline> [target] [-v|-vv]  — run a pipeline (e.g., /sq:run P456 152 -v)
+/sq:run <pipeline> [target] [--producer-only] [-v|-vv]  — run a pipeline (e.g., /sq:run P456 152 -v)
 ```
 
 ---
@@ -21,8 +24,10 @@ If the pipeline name is missing after stripping verbosity tokens, show the usage
 
 Run:
 ```bash
-sq run <pipeline> <target> <verbose_flags> --prompt-only
+sq run <pipeline> <target> <verbose_flags> <producer_flag> --prompt-only
 ```
+
+With `--producer-only` the run holds only the pipeline's producer step and stops after it; the stop line is printed by `sq run` when the step is done (`producer-only: stopped after <step> (commit <sha>); skipped: <steps>`).
 
 This initializes the pipeline run and outputs the first step's instructions as JSON. Capture:
 - The `run_id` (printed to stderr as `run_id=<value>`)
@@ -45,7 +50,7 @@ Parse the JSON output. The structure is:
   "total_steps": 6,
   "actions": [
     {
-      "action_type": "cf-op|dispatch|review|checkpoint|commit|summary|devlog",
+      "action_type": "cf-op|fix-context|dispatch|review|checkpoint|commit|summary|devlog",
       "instruction": "Human-readable description",
       "command": "shell command to run (if applicable)",
       "model": "model alias (if applicable)",
@@ -63,6 +68,10 @@ For each action in the step's `actions` list, execute based on `action_type`:
 ### cf-op
 Run the `command` field via Bash. Example: `cf set phase 4`, `cf build`.
 
+### fix-context
+Run the `command` field via Bash (`sq _fix-prompt …`). Its stdout is the assembled context for the next dispatch: keep it and do that work from it, as you would from `cf build` output for a phase step.
+If the command exits 1, show its error output and stop; do not continue to the dispatch.
+
 ### dispatch
 If the `command` field is present:
   Write the assembled context prompt to a temp file via Bash (`mktemp`).
@@ -74,24 +83,30 @@ Else:
   If `model_switch` is present (e.g., `/model opus`), note the recommended model for the user. Model switching cannot be automated — only the user can issue `/model` commands. State which model is recommended so the user can switch if desired.
 
 ### review
-Run the `command` field via Bash. Example: `sq review slice 152 --model glm52 -v`.
+Run the `command` field via Bash. Example: `sq review slice 152 --model glm53 -v`.
 Capture the output. The review will produce a verdict (PASS, CONCERNS, FAIL) and persist the review file automatically.
 
 ### checkpoint
 Evaluate based on the `trigger` field and the previous review's verdict:
 - `on-concerns`: Pause if verdict is CONCERNS or FAIL
 - `on-fail`: Pause if verdict is FAIL
-- `always`: Always pause — **you MUST stop and wait for the user**
+- `always`: Always pause
 - `never`: Skip (continue automatically)
 
-**IMPORTANT**: When a checkpoint triggers, you MUST stop all pipeline work immediately. Do not continue to the next action or step. Present the review findings to the user and explicitly ask:
+When a checkpoint triggers, stop: do not run the next action or step. Present the review findings to the user and ask:
 
 > "Checkpoint triggered ({trigger}). Verdict: {verdict}. Continue or abort?"
 
-Wait for the user's response before proceeding. This is not optional.
+Wait for the user's response before proceeding.
 
 ### commit
 Run the `command` field via Bash. Example: `git add -A && git commit -m 'phase-4: ...'`.
+
+If the `command` contains `{tmp_path}` (a fix commit, `sq _commit --subject fix …`):
+  Write your final JSON report from the preceding dispatch to a temp file via Bash (`mktemp`).
+  Replace `{tmp_path}` in the `command` field with the temp file path.
+  Run the command via Bash, then remove the temp file (`rm -f <path>`).
+  If the command exits 1, show its refusal and stop; the changes stay in the working tree.
 
 ### summary
 Generate a summary of the current session following the `resolved_instructions`.
